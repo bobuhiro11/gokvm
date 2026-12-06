@@ -17,6 +17,16 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+var (
+	errMigrationInProgress   = errors.New("migration already in progress")
+	errSourceStopped         = errors.New("source VM has already stopped for migration")
+	errNoVM                  = errors.New("no VM to migrate")
+	errInvalidACK            = errors.New("invalid destination ACK")
+	errDestinationDisk       = errors.New("migration destination disk must be a regular file")
+	errMemorySize            = errors.New("expected full guest memory of configured size")
+	errConfigurationMismatch = errors.New("migration VM configuration mismatch")
+)
+
 // MigrateStats holds transfer statistics for a completed live migration.
 type MigrateStats struct {
 	MemBytes   int64 // total guest-memory bytes sent (full + dirty rounds)
@@ -75,8 +85,10 @@ func (v *VMM) handleControl(conn net.Conn) {
 	scanner := bufio.NewScanner(conn)
 	scanned := scanner.Scan()
 	addr, ok := strings.CutPrefix(strings.TrimSpace(scanner.Text()), "MIGRATE ")
+
 	if !scanned || !ok {
 		_, _ = fmt.Fprintln(conn, "ERROR unknown command")
+
 		return
 	}
 
@@ -84,8 +96,10 @@ func (v *VMM) handleControl(conn net.Conn) {
 	if err != nil {
 		log.Printf("migration to %q failed: %v", addr, err)
 		_, _ = fmt.Fprintf(conn, "ERROR %v\n", err)
+
 		return
 	}
+
 	_, _ = fmt.Fprintf(conn, "OK\n%s\n", stats)
 	conn.Close()
 	close(v.migrated)
@@ -94,11 +108,12 @@ func (v *VMM) handleControl(conn net.Conn) {
 // MigrateTo streams guest RAM while the VM runs, then hands off the stopped VM.
 func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 	if !v.migrationMu.TryLock() {
-		return nil, errors.New("migration already in progress")
+		return nil, errMigrationInProgress
 	}
 	defer v.migrationMu.Unlock()
+
 	if v.cutover {
-		return nil, errors.New("source VM has already stopped for migration")
+		return nil, errSourceStopped
 	}
 
 	conn, err := net.DialTimeout("tcp", addr, 30*time.Second)
@@ -106,8 +121,9 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 		return nil, err
 	}
 	defer conn.Close()
+
 	if v.Machine == nil {
-		return nil, errors.New("no VM to migrate")
+		return nil, errNoVM
 	}
 
 	var disk *os.File
@@ -122,6 +138,7 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 	if err := v.EnableDirtyTracking(); err != nil {
 		return nil, err
 	}
+
 	defer func() {
 		if !v.cutover {
 			retErr = errors.Join(retErr, v.DisableDirtyTracking())
@@ -132,9 +149,11 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 
 	mem := v.Mem()
 	memBytes := int64(len(mem))
+
 	if err := migration.WriteHeader(conn, migration.MsgMemoryFull, memBytes); err != nil {
 		return nil, err
 	}
+
 	if _, err := conn.Write(mem); err != nil {
 		return nil, err
 	}
@@ -142,6 +161,7 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 	// Never restart the source after cutover, even if the ACK is lost.
 	v.cutover = true
 	v.PauseAndWait()
+
 	if err := v.QuiesceDevices(); err != nil {
 		return nil, err
 	}
@@ -150,10 +170,12 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 	if err != nil {
 		return nil, err
 	}
+
 	pages, err := migration.SendDirty(conn, mem, bitmap)
 	if err != nil {
 		return nil, err
 	}
+
 	stats := MigrateStats{
 		MemPages: memBytes/migration.PageSize + int64(pages),
 		MemBytes: memBytes + int64(pages)*migration.PageSize,
@@ -164,11 +186,14 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 		if err != nil {
 			return nil, err
 		}
+
 		stats.DiskBytes = info.Size()
 		stats.DiskBlocks = (stats.DiskBytes + 511) / 512
+
 		if err := migration.WriteHeader(conn, migration.MsgDiskFull, stats.DiskBytes); err != nil {
 			return nil, err
 		}
+
 		if _, err := io.CopyN(conn, disk, stats.DiskBytes); err != nil {
 			return nil, err
 		}
@@ -178,9 +203,11 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 	if err != nil {
 		return nil, err
 	}
+
 	if err := migration.SendSnapshot(conn, snap); err != nil {
 		return nil, err
 	}
+
 	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return nil, err
 	}
@@ -189,9 +216,11 @@ func (v *VMM) MigrateTo(addr string) (_ *MigrateStats, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("waiting for destination ACK: %w", err)
 	}
+
 	if payload.N != 0 {
-		return nil, errors.New("invalid destination ACK")
+		return nil, errInvalidACK
 	}
+
 	return &stats, nil
 }
 
@@ -215,25 +244,32 @@ func (v *VMM) Incoming(listenAddr string) error {
 		return err
 	}
 	defer m.Close()
+
 	if v.TapIfName != "" {
 		if err := m.AddTapIf(v.TapIfName); err != nil {
 			return err
 		}
 	}
+
 	var target string
+
 	var diskMode os.FileMode
+
 	if v.Disk != "" {
 		target, err = filepath.EvalSymlinks(v.Disk)
 		if err != nil {
 			return err
 		}
+
 		info, err := os.Stat(target)
 		if err != nil {
 			return err
 		}
+
 		if !info.Mode().IsRegular() {
-			return errors.New("migration destination disk must be a regular file")
+			return errDestinationDisk
 		}
+
 		diskMode = info.Mode().Perm()
 	}
 
@@ -241,9 +277,11 @@ func (v *VMM) Incoming(listenAddr string) error {
 	if err != nil {
 		return err
 	}
+
 	if payload.N != int64(len(m.Mem())) {
-		return errors.New("expected full guest memory of configured size")
+		return errMemorySize
 	}
+
 	if _, err := io.ReadFull(payload, m.Mem()); err != nil {
 		return err
 	}
@@ -252,35 +290,21 @@ func (v *VMM) Incoming(listenAddr string) error {
 	if err != nil {
 		return err
 	}
+
 	if err := migration.ReadDirty(payload, m.Mem()); err != nil {
 		return err
 	}
 
 	var diskPath string
+
 	if target != "" {
-		payload, err := migration.ReadFrame(conn, migration.MsgDiskFull)
+		diskPath, err = receiveDisk(conn, target, diskMode)
 		if err != nil {
 			return err
 		}
-		disk, err := os.CreateTemp(filepath.Dir(target), ".gokvm-disk-*")
-		if err != nil {
-			return err
-		}
-		diskPath = disk.Name()
+
 		defer os.Remove(diskPath)
-		defer disk.Close()
-		if _, err := io.CopyN(disk, payload, payload.N); err != nil {
-			return err
-		}
-		if err := disk.Chmod(diskMode); err != nil {
-			return err
-		}
-		if err := disk.Sync(); err != nil {
-			return err
-		}
-		if err := disk.Close(); err != nil {
-			return err
-		}
+
 		if err := m.AddDisk(diskPath); err != nil {
 			return err
 		}
@@ -290,39 +314,83 @@ func (v *VMM) Incoming(listenAddr string) error {
 	if err != nil {
 		return err
 	}
+
 	snap, err := migration.ReadSnapshot(payload)
 	if err != nil {
 		return err
 	}
+
 	if len(snap.VCPUStates) != v.NCPUs ||
 		(snap.Devices.Blk != nil) != (v.Disk != "") || (snap.Devices.Net != nil) != (v.TapIfName != "") {
-		return errors.New("migration VM configuration mismatch")
+		return errConfigurationMismatch
 	}
+
 	if err := m.InitDevices(snap.Devices.PVH); err != nil {
 		return err
 	}
+
 	if err := applySnapshot(m, snap); err != nil {
 		return err
 	}
+
 	if diskPath != "" {
 		if err := os.Rename(diskPath, target); err != nil {
 			return err
 		}
 	}
+
 	if err := migration.WriteHeader(conn, migration.MsgReady, 0); err != nil {
 		return err
 	}
+
 	conn.Close()
+
 	v.Machine = m
 
 	var g errgroup.Group
+
 	for cpu := 0; cpu < v.NCPUs; cpu++ {
 		i := cpu
+
 		g.Go(func() error {
 			return m.VCPU(os.Stderr, i, v.TraceCount)
 		})
 	}
+
 	return g.Wait()
+}
+
+func receiveDisk(r io.Reader, target string, mode os.FileMode) (_ string, retErr error) {
+	payload, err := migration.ReadFrame(r, migration.MsgDiskFull)
+	if err != nil {
+		return "", err
+	}
+
+	disk, err := os.CreateTemp(filepath.Dir(target), ".gokvm-disk-*")
+	if err != nil {
+		return "", err
+	}
+
+	defer func() {
+		if retErr != nil {
+			disk.Close()
+			os.Remove(disk.Name())
+		}
+	}()
+
+	if _, err := io.CopyN(disk, payload, payload.N); err != nil {
+		return "", err
+	}
+
+	if err := disk.Chmod(mode); err != nil {
+		return "", err
+	}
+
+	if err := disk.Sync(); err != nil {
+		return "", err
+	}
+
+	return disk.Name(), disk.Close()
 }
 
 func buildSnapshot(v *VMM) (*migration.Snapshot, error) {

@@ -66,7 +66,8 @@ type VirtQueue struct {
 }
 
 func validQueueAddress(mem []byte, addr uint64) bool {
-	return addr == 0 || (addr%4096 == 0 && addr < uint64(len(mem)) && uint64(len(mem))-addr >= uint64(unsafe.Sizeof(VirtQueue{})))
+	return addr == 0 || (addr%4096 == 0 && addr < uint64(len(mem)) &&
+		uint64(len(mem))-addr >= uint64(unsafe.Sizeof(VirtQueue{})))
 }
 
 func queueAddress(mem []byte, queue *VirtQueue) uint64 {
@@ -81,17 +82,21 @@ func restoreQueues(mem []byte, queues []*VirtQueue, addresses []uint64, header, 
 	if len(savedHeader) != len(header) {
 		return errMigrationHeader
 	}
+
 	for _, addr := range addresses {
 		if !validQueueAddress(mem, addr) {
 			return errMigrationQueueAddress
 		}
 	}
+
 	for i, addr := range addresses {
 		queues[i] = nil
 		if addr != 0 {
 			queues[i] = (*VirtQueue)(unsafe.Pointer(&mem[addr]))
 		}
 	}
+
 	copy(header, savedHeader)
+
 	return nil
 }

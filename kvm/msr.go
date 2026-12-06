@@ -9,6 +9,8 @@ import (
 	"unsafe"
 )
 
+var errIncompleteMSRRestore = errors.New("KVM restored fewer MSRs than requested")
+
 type MSR uint32
 
 const (
@@ -236,10 +238,13 @@ func SetMSRs(vcpuFd uintptr, msrs *MSRS) error {
 	if err != nil {
 		return err
 	}
+
 	n, err := Ioctl(vcpuFd, IIOW(kvmSetMSRS, 8), uintptr(unsafe.Pointer(&data[0])))
+
 	if err == nil && n != uintptr(msrs.NMSRs) {
-		return fmt.Errorf("KVM restored %d of %d MSRs (stopped at %#x)", n, msrs.NMSRs, msrs.Entries[n].Index)
+		return fmt.Errorf("%w: %d of %d (stopped at %#x)", errIncompleteMSRRestore, n, msrs.NMSRs, msrs.Entries[n].Index)
 	}
+
 	return err
 }
 
@@ -248,11 +253,14 @@ func GetMSRs(vcpuFd uintptr, msrs *MSRS) error {
 	if err != nil {
 		return err
 	}
+
 	n, err := Ioctl(vcpuFd, IIOWR(kvmGetMSRS, 8), uintptr(unsafe.Pointer(&data[0])))
 	if err != nil {
 		return err
 	}
+
 	msrs.NMSRs = uint32(n)
 	msrs.Entries = msrs.Entries[:n]
+
 	return binary.Read(bytes.NewReader(data[8:]), binary.LittleEndian, msrs.Entries)
 }

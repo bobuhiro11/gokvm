@@ -1,10 +1,13 @@
 package kvm
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"unsafe"
 )
+
+var errIncompatibleXSaveSize = errors.New("incompatible XSAVE size")
 
 // Regs are registers for both 386 and amd64.
 // In 386 mode, only some of them are used.
@@ -216,7 +219,9 @@ func GetXSave(vmFd, vcpuFd uintptr) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	op := uintptr(kvmGetXSave)
+
 	if size == 0 {
 		size = xsaveSize
 	} else {
@@ -226,6 +231,7 @@ func GetXSave(vmFd, vcpuFd uintptr) ([]byte, error) {
 	data := make([]byte, size)
 	_, err = Ioctl(vcpuFd, IIOR(op, xsaveSize), uintptr(unsafe.Pointer(&data[0])))
 	runtime.KeepAlive(data)
+
 	return data, err
 }
 
@@ -234,13 +240,17 @@ func SetXSave(vmFd, vcpuFd uintptr, data []byte) error {
 	if err != nil {
 		return err
 	}
+
 	if size == 0 {
 		size = xsaveSize
 	}
+
 	if uintptr(len(data)) != size {
-		return fmt.Errorf("XSAVE size %d differs from destination size %d", len(data), size)
+		return fmt.Errorf("%w: got %d, expected %d", errIncompatibleXSaveSize, len(data), size)
 	}
+
 	_, err = Ioctl(vcpuFd, IIOW(kvmSetXSave, xsaveSize), uintptr(unsafe.Pointer(&data[0])))
 	runtime.KeepAlive(data)
+
 	return err
 }

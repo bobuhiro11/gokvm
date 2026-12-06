@@ -12,6 +12,8 @@ import (
 	"github.com/bobuhiro11/gokvm/migration"
 )
 
+var errMigrationInputTooLarge = errors.New("serial migration input too large")
+
 const (
 	COM1Addr = 0x03f8
 )
@@ -147,16 +149,20 @@ func (s *Serial) Start(in bufio.Reader, restoreMode func(), irqInject func() err
 
 			break
 		}
+
 		s.inputMu.Lock()
 		if s.quiesced {
 			s.inputMu.Unlock()
+
 			return nil
 		}
+
 		s.inputWG.Add(1)
 		s.inputMu.Unlock()
 		select {
 		case <-s.stopped:
 			s.inputWG.Done()
+
 			return nil
 		case s.inputChan <- b:
 			if err := irqInject(); err != nil {
@@ -196,16 +202,20 @@ func (s *Serial) GetState() migration.SerialState {
 		state.Input[i] = <-s.inputChan
 		s.inputChan <- state.Input[i]
 	}
+
 	return state
 }
 
 func (s *Serial) SetState(state migration.SerialState) error {
 	if len(state.Input) > cap(s.inputChan)-len(s.inputChan) {
-		return errors.New("serial migration input too large")
+		return errMigrationInputTooLarge
 	}
+
 	s.IER, s.LCR = state.IER, state.LCR
+
 	for _, b := range state.Input {
 		s.inputChan <- b
 	}
+
 	return nil
 }

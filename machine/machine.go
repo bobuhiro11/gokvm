@@ -159,6 +159,7 @@ type Machine struct {
 func (m *Machine) Close() error {
 	m.PauseAndWait()
 	_ = m.QuiesceDevices()
+
 	return nil
 }
 
@@ -170,19 +171,23 @@ func (m *Machine) QuiesceDevices() error {
 	}
 
 	var err error
+
 	for _, d := range m.pci.Devices {
 		if c, ok := d.(io.Closer); ok {
 			err = errors.Join(err, c.Close())
 		}
 	}
+
 	return err
 }
 
 func (m *Machine) PauseAndWait() {
 	m.vcpuMu.Lock()
 	atomic.StoreUint32(&m.stopped, 1)
+
 	for i, r := range m.runs {
 		r.ImmediateExit = 1
+
 		if tid := atomic.LoadInt32(&m.vcpuTIDs[i]); tid != 0 {
 			_ = syscall.Tgkill(os.Getpid(), int(tid), syscall.SIGURG)
 		}
@@ -194,9 +199,11 @@ func (m *Machine) PauseAndWait() {
 func (m *Machine) startVCPU() bool {
 	m.vcpuMu.Lock()
 	defer m.vcpuMu.Unlock()
+
 	if atomic.LoadUint32(&m.stopped) != 0 {
 		return false
 	}
+
 	m.devicesOnce.Do(func() {
 		for _, dev := range m.pci.Devices {
 			switch d := dev.(type) {
@@ -208,6 +215,7 @@ func (m *Machine) startVCPU() bool {
 		}
 	})
 	m.vcpuWG.Add(1)
+
 	return true
 }
 
@@ -858,6 +866,7 @@ func (m *Machine) RunInfiniteLoop(cpu int) error {
 		return ErrMachineStopped
 	}
 	defer m.vcpuWG.Done()
+
 	return m.runInfiniteLoop(cpu)
 }
 
@@ -914,9 +923,11 @@ func (m *Machine) RunOnce(cpu int) (bool, error) {
 		if atomic.LoadUint32(&m.stopped) != 0 {
 			return false, ErrMachineStopped
 		}
+
 		if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) {
 			return true, nil
 		}
+
 		return false, err
 	}
 
@@ -1378,6 +1389,7 @@ func (m *Machine) InitDevices(pvhBoot bool) error {
 	if m.serial, err = serial.New(m); err != nil {
 		return err
 	}
+
 	if pvhBoot {
 		m.AddDevice(&iodev.FWDebug{}) // Port 0x402
 		m.AddDevice(iodev.NewCMOS(0xC000000, 0x0))
@@ -1386,6 +1398,8 @@ func (m *Machine) InitDevices(pvhBoot bool) error {
 		m.AddDevice(iodev.NewCMOS(0xC000_0000, 0x0))
 		m.AddDevice(&iodev.Noop{Port: 0x80, Psize: 0xA0})
 	}
+
 	m.initIOPortHandlers()
+
 	return nil
 }

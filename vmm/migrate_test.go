@@ -2,6 +2,7 @@ package vmm_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bobuhiro11/gokvm/machine"
 	"github.com/bobuhiro11/gokvm/vmm"
 )
 
@@ -33,6 +35,7 @@ func TestDiskMigration(t *testing.T) { //nolint:paralleltest
 	if os.Getuid() != 0 {
 		t.Skip("requires root (run inside unshare --user --net --map-root-user)")
 	}
+
 	if _, err := os.Stat("/dev/kvm"); os.IsNotExist(err) {
 		t.Skip("/dev/kvm is unavailable")
 	}
@@ -41,15 +44,20 @@ func TestDiskMigration(t *testing.T) { //nolint:paralleltest
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	dir := t.TempDir()
 	srcDisk, dstDisk := dir+"/source.img", dir+"/destination.img"
+
 	if err := os.WriteFile(dstDisk, image, 0o600); err != nil {
 		t.Fatal(err)
 	}
+
 	if len(image) < migMarkerOff+len(migMarker) {
 		t.Fatal("disk fixture is too small for migration marker")
 	}
+
 	copy(image[migMarkerOff:], migMarker)
+
 	if err := os.WriteFile(srcDisk, image, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -69,27 +77,38 @@ func TestDiskMigration(t *testing.T) { //nolint:paralleltest
 	if err := src.Init(); err != nil {
 		t.Fatal(err)
 	}
+
 	t.Cleanup(func() { src.Close() })
+
 	if err := src.Setup(); err != nil {
 		t.Fatal(err)
 	}
+
 	src.GetSerial().SetOutput(io.Discard)
 
 	ip(t, "link", "set", "lo", "up")
 	ip(t, "link", "set", migSrcTap, "up")
 	ip(t, "addr", "add", migSrcHostIP+"/"+migPrefixLen, "dev", migSrcTap)
-	go src.RunInfiniteLoop(0)
+
+	go func() {
+		if err := src.RunInfiniteLoop(0); err != nil && !errors.Is(err, machine.ErrMachineStopped) {
+			t.Logf("source vCPU exited: %v", err)
+		}
+	}()
 	migWaitForPing(t, migSrcTap)
 
 	dst := vmm.New(vmm.Config{
 		Dev: "/dev/kvm", Disk: dstDisk, TapIfName: migDstTap, NCPUs: 1, MemSize: 512 << 20,
 	})
+
 	t.Cleanup(func() {
 		if dst.Machine != nil {
 			dst.Close()
 		}
 	})
+
 	incoming := make(chan error, 1)
+
 	go func() { incoming <- dst.Incoming(migListenAddr) }()
 	time.Sleep(200 * time.Millisecond)
 
@@ -106,10 +125,12 @@ func TestDiskMigration(t *testing.T) { //nolint:paralleltest
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	received, err := os.ReadFile(dstDisk)
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if !bytes.Equal(sent, received) || !bytes.Contains(received, migMarker) {
 		t.Fatal("destination disk differs from the marked source disk")
 	}
@@ -121,6 +142,7 @@ func TestDiskMigration(t *testing.T) { //nolint:paralleltest
 
 func ip(t *testing.T, args ...string) {
 	t.Helper()
+
 	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
 		t.Fatalf("ip %v: %v (%s)", args, err, out)
 	}

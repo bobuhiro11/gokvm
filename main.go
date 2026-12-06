@@ -19,37 +19,7 @@ func main() {
 	}
 
 	if bootArgs != nil {
-		c := &vmm.Config{
-			Dev:        bootArgs.Dev,
-			Kernel:     bootArgs.Kernel,
-			Initrd:     bootArgs.Initrd,
-			Params:     bootArgs.Params,
-			TapIfName:  bootArgs.TapIfName,
-			Disk:       bootArgs.Disk,
-			NCPUs:      bootArgs.NCPUs,
-			MemSize:    bootArgs.MemSize,
-			TraceCount: bootArgs.TraceCount,
-		}
-
-		vmm := vmm.New(*c)
-
-		if err := vmm.Init(); err != nil {
-			log.Fatal(err)
-		}
-
-		if err := vmm.Setup(); err != nil {
-			log.Fatal(err)
-		}
-
-		sockPath, err := vmm.StartControlSocket()
-		if err != nil {
-			log.Printf("warning: control socket unavailable: %v", err)
-		} else {
-			defer os.Remove(sockPath)
-			fmt.Printf("control socket: %s\r\n", sockPath)
-		}
-
-		if err := vmm.Boot(); err != nil {
+		if err := bootVM(bootArgs); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -86,12 +56,50 @@ func main() {
 			log.Fatalf("connect to control socket %s: %v", migrateArgs.Sock, err)
 		}
 
-		defer conn.Close()
 		if _, err := fmt.Fprintf(conn, "MIGRATE %s\n", migrateArgs.To); err != nil {
+			conn.Close()
 			log.Fatal(err)
 		}
-		if _, err := io.Copy(os.Stdout, conn); err != nil {
+
+		_, err = io.Copy(os.Stdout, conn)
+		conn.Close()
+
+		if err != nil {
 			log.Fatal(err)
 		}
 	}
+}
+
+func bootVM(bootArgs *flag.BootArgs) error {
+	c := &vmm.Config{
+		Dev:        bootArgs.Dev,
+		Kernel:     bootArgs.Kernel,
+		Initrd:     bootArgs.Initrd,
+		Params:     bootArgs.Params,
+		TapIfName:  bootArgs.TapIfName,
+		Disk:       bootArgs.Disk,
+		NCPUs:      bootArgs.NCPUs,
+		MemSize:    bootArgs.MemSize,
+		TraceCount: bootArgs.TraceCount,
+	}
+
+	vmm := vmm.New(*c)
+
+	if err := vmm.Init(); err != nil {
+		return err
+	}
+
+	if err := vmm.Setup(); err != nil {
+		return err
+	}
+
+	sockPath, err := vmm.StartControlSocket()
+	if err != nil {
+		log.Printf("warning: control socket unavailable: %v", err)
+	} else {
+		defer os.Remove(sockPath)
+		fmt.Printf("control socket: %s\r\n", sockPath)
+	}
+
+	return vmm.Boot()
 }

@@ -127,6 +127,7 @@ func (v *VMM) Boot() error {
 	if !term.IsTerminal() {
 		fmt.Fprintln(os.Stderr, "this is not terminal and does not accept input")
 		<-v.migrated
+
 		return nil
 	}
 
@@ -156,9 +157,11 @@ func (v *VMM) Boot() error {
 		v.migrationMu.Lock()
 		cutover := v.cutover
 		v.migrationMu.Unlock()
+
 		if cutover {
 			<-v.migrated
 		}
+
 		if err != nil {
 			log.Print(err)
 		}

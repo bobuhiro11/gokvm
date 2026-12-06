@@ -120,6 +120,7 @@ func (v *Blk) Read(port uint64, bytes []byte) error {
 
 func (v *Blk) Start() {
 	v.threadWG.Add(1)
+
 	go func() {
 		defer v.threadWG.Done()
 		v.IOThreadEntry()
@@ -196,6 +197,7 @@ func (v *Blk) IO() error {
 		usedRing.Ring[uidx%QueueSize].Len = 0
 
 		var buf [3][]byte
+
 		var addr [3]uint64
 
 		for i := 0; i < 3; i++ {
@@ -250,6 +252,7 @@ func (v *Blk) IO() error {
 		if v.MarkDirty != nil {
 			v.MarkDirty(addr[2], 1)
 		}
+
 		StoreAddU16(&usedRing.Idx, 1)
 		v.LastAvailIdx[sel]++
 	}
@@ -312,6 +315,7 @@ func (v *Blk) Size() uint64 {
 func (v *Blk) Close() error {
 	v.closeOnce.Do(func() { close(v.done) })
 	v.threadWG.Wait()
+
 	return v.file.Close()
 }
 
@@ -319,11 +323,13 @@ func (v *Blk) Close() error {
 func (v *Blk) GetState() *migration.BlkState {
 	s := &migration.BlkState{LastAvailIdx: v.LastAvailIdx}
 	s.HdrBytes = bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
+
 	for i, queue := range v.VirtQueue {
 		if queue != nil {
 			s.QueuePhysAddr[i] = queueAddress(v.Mem, queue)
 		}
 	}
+
 	return s
 }
 
@@ -332,8 +338,10 @@ func (v *Blk) SetState(s *migration.BlkState, mem []byte) error {
 	if err := restoreQueues(mem, v.VirtQueue[:], s.QueuePhysAddr[:], header, s.HdrBytes); err != nil {
 		return err
 	}
+
 	v.Mem = mem
 	v.LastAvailIdx = s.LastAvailIdx
+
 	return nil
 }
 
@@ -346,6 +354,7 @@ func NewBlk(path string, irq uint8, irqInjector IRQInjector, mem []byte) (*Blk, 
 	fileInfo, err := file.Stat()
 	if err != nil {
 		file.Close()
+
 		return nil, err
 	}
 

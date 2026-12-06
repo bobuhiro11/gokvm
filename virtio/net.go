@@ -190,6 +190,7 @@ func (v *Net) Rx() error {
 		}
 
 		copy(v.Mem[desc.Addr:desc.Addr+uint64(l)], packet[:l])
+
 		if v.MarkDirty != nil {
 			v.MarkDirty(desc.Addr, uint64(l))
 		}
@@ -217,6 +218,7 @@ func (v *Net) Rx() error {
 
 func (v *Net) Start() {
 	v.threadWG.Add(2)
+
 	go func() {
 		defer v.threadWG.Done()
 		v.TxThreadEntry()
@@ -364,6 +366,7 @@ func (v *Net) Size() uint64 {
 
 func (v *Net) Close() error {
 	var err error
+
 	v.closeOnce.Do(func() {
 		signal.Stop(v.rxKick)
 		close(v.done)
@@ -372,6 +375,7 @@ func (v *Net) Close() error {
 			err = c.Close()
 		}
 	})
+
 	return err
 }
 
@@ -379,11 +383,13 @@ func (v *Net) Close() error {
 func (v *Net) GetState() *migration.NetState {
 	s := &migration.NetState{LastAvailIdx: v.LastAvailIdx}
 	s.HdrBytes = bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
+
 	for i, queue := range v.VirtQueue {
 		if queue != nil {
 			s.QueuePhysAddr[i] = queueAddress(v.Mem, queue)
 		}
 	}
+
 	return s
 }
 
@@ -392,8 +398,10 @@ func (v *Net) SetState(s *migration.NetState, mem []byte) error {
 	if err := restoreQueues(mem, v.VirtQueue[:], s.QueuePhysAddr[:], header, s.HdrBytes); err != nil {
 		return err
 	}
+
 	v.Mem = mem
 	v.LastAvailIdx = s.LastAvailIdx
+
 	return nil
 }
 
