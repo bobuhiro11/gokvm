@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"sync"
 
 	"github.com/bobuhiro11/gokvm/migration"
 )
@@ -27,6 +28,10 @@ type Serial struct {
 	LCR byte
 
 	inputChan chan byte
+	inputMu   sync.Mutex
+	inputWG   sync.WaitGroup
+	quiesced  bool
+	stopped   chan struct{}
 
 	irqInjector IRQInjector
 	output      io.Writer
@@ -36,6 +41,7 @@ func New(irqInjector IRQInjector) (*Serial, error) {
 	s := &Serial{
 		IER: 0, LCR: 0,
 		inputChan:   make(chan byte, 10000),
+		stopped:     make(chan struct{}),
 		irqInjector: irqInjector,
 		output:      os.Stdout,
 	}
@@ -141,13 +147,23 @@ func (s *Serial) Start(in bufio.Reader, restoreMode func(), irqInject func() err
 
 			break
 		}
-		s.GetInputChan() <- b
-
-		if len(s.GetInputChan()) > 0 {
+		s.inputMu.Lock()
+		if s.quiesced {
+			s.inputMu.Unlock()
+			return nil
+		}
+		s.inputWG.Add(1)
+		s.inputMu.Unlock()
+		select {
+		case <-s.stopped:
+			s.inputWG.Done()
+			return nil
+		case s.inputChan <- b:
 			if err := irqInject(); err != nil {
 				log.Printf("InjectSerialIRQ: %v", err)
 			}
 		}
+		s.inputWG.Done()
 
 		if before == 0x1 && b == 'x' {
 			restoreMode()
@@ -161,13 +177,35 @@ func (s *Serial) Start(in bufio.Reader, restoreMode func(), irqInject func() err
 	return io.EOF
 }
 
-// GetState returns the host-side state of the serial device.
-func (s *Serial) GetState() migration.SerialState {
-	return migration.SerialState{IER: s.IER, LCR: s.LCR}
+func (s *Serial) Quiesce() {
+	s.inputMu.Lock()
+	if !s.quiesced {
+		s.quiesced = true
+		close(s.stopped)
+	}
+	s.inputMu.Unlock()
+	s.inputWG.Wait()
 }
 
-// SetState restores the host-side state of the serial device.
-func (s *Serial) SetState(state migration.SerialState) {
-	s.IER = state.IER
-	s.LCR = state.LCR
+func (s *Serial) GetState() migration.SerialState {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+
+	state := migration.SerialState{IER: s.IER, LCR: s.LCR, Input: make([]byte, len(s.inputChan))}
+	for i := range state.Input {
+		state.Input[i] = <-s.inputChan
+		s.inputChan <- state.Input[i]
+	}
+	return state
+}
+
+func (s *Serial) SetState(state migration.SerialState) error {
+	if len(state.Input) > cap(s.inputChan)-len(s.inputChan) {
+		return errors.New("serial migration input too large")
+	}
+	s.IER, s.LCR = state.IER, state.LCR
+	for _, b := range state.Input {
+		s.inputChan <- b
+	}
+	return nil
 }

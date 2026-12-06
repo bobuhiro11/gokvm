@@ -183,7 +183,7 @@ func Run(vcpuFd uintptr) error {
 	// we call the syscall directly here.
 	// refs: https://github.com/kvmtool/kvmtool/blob/415f92c33a227c02f6719d4594af6fad10f07abf/kvm-cpu.c#L44
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, vcpuFd, IIO(kvmRun), 0)
-	if errno == syscall.EAGAIN || errno == syscall.EINTR || errno == 0 {
+	if errno == 0 {
 		return nil
 	}
 

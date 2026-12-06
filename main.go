@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -18,7 +19,39 @@ func main() {
 	}
 
 	if bootArgs != nil {
-		bootVM(bootArgs)
+		c := &vmm.Config{
+			Dev:        bootArgs.Dev,
+			Kernel:     bootArgs.Kernel,
+			Initrd:     bootArgs.Initrd,
+			Params:     bootArgs.Params,
+			TapIfName:  bootArgs.TapIfName,
+			Disk:       bootArgs.Disk,
+			NCPUs:      bootArgs.NCPUs,
+			MemSize:    bootArgs.MemSize,
+			TraceCount: bootArgs.TraceCount,
+		}
+
+		vmm := vmm.New(*c)
+
+		if err := vmm.Init(); err != nil {
+			log.Fatal(err)
+		}
+
+		if err := vmm.Setup(); err != nil {
+			log.Fatal(err)
+		}
+
+		sockPath, err := vmm.StartControlSocket()
+		if err != nil {
+			log.Printf("warning: control socket unavailable: %v", err)
+		} else {
+			defer os.Remove(sockPath)
+			fmt.Printf("control socket: %s\r\n", sockPath)
+		}
+
+		if err := vmm.Boot(); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	if probeArgs != nil {
@@ -53,64 +86,12 @@ func main() {
 			log.Fatalf("connect to control socket %s: %v", migrateArgs.Sock, err)
 		}
 
-		cmd := fmt.Sprintf("MIGRATE %s\n", migrateArgs.To)
-		if _, err := fmt.Fprint(conn, cmd); err != nil {
-			conn.Close()
+		defer conn.Close()
+		if _, err := fmt.Fprintf(conn, "MIGRATE %s\n", migrateArgs.To); err != nil {
 			log.Fatal(err)
 		}
-
-		var resp []byte
-
-		buf := make([]byte, 512)
-
-		for {
-			n, readErr := conn.Read(buf)
-			if n > 0 {
-				resp = append(resp, buf[:n]...)
-			}
-
-			if readErr != nil {
-				break
-			}
+		if _, err := io.Copy(os.Stdout, conn); err != nil {
+			log.Fatal(err)
 		}
-
-		fmt.Printf("%s", resp)
-
-		conn.Close()
-	}
-}
-
-func bootVM(bootArgs *flag.BootArgs) {
-	c := &vmm.Config{
-		Dev:        bootArgs.Dev,
-		Kernel:     bootArgs.Kernel,
-		Initrd:     bootArgs.Initrd,
-		Params:     bootArgs.Params,
-		TapIfName:  bootArgs.TapIfName,
-		Disk:       bootArgs.Disk,
-		NCPUs:      bootArgs.NCPUs,
-		MemSize:    bootArgs.MemSize,
-		TraceCount: bootArgs.TraceCount,
-	}
-
-	v := vmm.New(*c)
-
-	if err := v.Init(); err != nil {
-		log.Fatal(err)
-	}
-
-	if err := v.Setup(); err != nil {
-		log.Fatal(err)
-	}
-
-	sockPath, err := v.StartControlSocket()
-	if err != nil {
-		log.Printf("warning: control socket unavailable: %v", err)
-	} else {
-		fmt.Printf("control socket: %s\r\n", sockPath)
-	}
-
-	if err := v.Boot(); err != nil {
-		log.Fatal(err)
 	}
 }

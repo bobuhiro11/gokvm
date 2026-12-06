@@ -40,6 +40,7 @@ type Net struct {
 
 	VirtQueue    [2]*VirtQueue
 	Mem          []byte
+	MarkDirty    func(addr, size uint64)
 	LastAvailIdx [2]uint16
 
 	tap io.ReadWriter
@@ -114,9 +115,6 @@ func (v *Net) Read(port uint64, bytes []byte) error {
 }
 
 func (v *Net) RxThreadEntry() {
-	v.threadWG.Add(1)
-	defer v.threadWG.Done()
-
 	log.Println("virtio-net: RxThreadEntry started")
 
 	for {
@@ -160,6 +158,10 @@ func (v *Net) Rx() error {
 		return ErrNoRxBuf
 	}
 
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
+	}
+
 	const NONE = uint16(256)
 	headDescID := NONE
 	prevDescID := NONE
@@ -188,6 +190,9 @@ func (v *Net) Rx() error {
 		}
 
 		copy(v.Mem[desc.Addr:desc.Addr+uint64(l)], packet[:l])
+		if v.MarkDirty != nil {
+			v.MarkDirty(desc.Addr, uint64(l))
+		}
 
 		packet = packet[l:]
 		desc.Len = l
@@ -210,10 +215,19 @@ func (v *Net) Rx() error {
 	return v.IRQInjector.InjectVirtioNetIRQ()
 }
 
-func (v *Net) TxThreadEntry() {
-	v.threadWG.Add(1)
-	defer v.threadWG.Done()
+func (v *Net) Start() {
+	v.threadWG.Add(2)
+	go func() {
+		defer v.threadWG.Done()
+		v.TxThreadEntry()
+	}()
+	go func() {
+		defer v.threadWG.Done()
+		v.RxThreadEntry()
+	}()
+}
 
+func (v *Net) TxThreadEntry() {
 	log.Println("virtio-net: TxThreadEntry started")
 
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -252,6 +266,10 @@ func (v *Net) Tx() error {
 
 	if v.LastAvailIdx[sel] == LoadU16(&availRing.Idx) {
 		return ErrNoTxPacket
+	}
+
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
 	}
 
 	for v.LastAvailIdx[sel] != LoadU16(&availRing.Idx) {
@@ -345,60 +363,38 @@ func (v *Net) Size() uint64 {
 }
 
 func (v *Net) Close() error {
-	log.Println("virtio-net: Close called")
-	signal.Stop(v.rxKick)
-
-	v.closeOnce.Do(func() { close(v.done) })
-
-	if c, ok := v.tap.(io.Closer); ok {
-		return c.Close()
-	}
-
-	return nil
+	var err error
+	v.closeOnce.Do(func() {
+		signal.Stop(v.rxKick)
+		close(v.done)
+		v.threadWG.Wait()
+		if c, ok := v.tap.(io.Closer); ok {
+			err = c.Close()
+		}
+	})
+	return err
 }
 
-// WaitStopped blocks until both TxThread and RxThread have exited.
-// Call after Close() to ensure threads are no longer writing to guest memory.
-func (v *Net) WaitStopped() { v.threadWG.Wait() }
-
-// GetState returns the host-side state of the virtio-net device.
-// The caller must ensure Tx/Rx threads are not running concurrently.
+// GetState and SetState require the device workers to be stopped.
 func (v *Net) GetState() *migration.NetState {
-	s := &migration.NetState{}
-
-	hdrBytes := make([]byte, unsafe.Sizeof(v.Hdr))
-	copy(hdrBytes, unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
-	s.HdrBytes = hdrBytes
-
-	s.LastAvailIdx = v.LastAvailIdx
-
-	for i, vq := range v.VirtQueue {
-		if vq != nil {
-			s.QueuePhysAddr[i] = uint64(uintptr(unsafe.Pointer(vq)) - uintptr(unsafe.Pointer(&v.Mem[0])))
+	s := &migration.NetState{LastAvailIdx: v.LastAvailIdx}
+	s.HdrBytes = bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
+	for i, queue := range v.VirtQueue {
+		if queue != nil {
+			s.QueuePhysAddr[i] = queueAddress(v.Mem, queue)
 		}
 	}
-
 	return s
 }
 
-// SetState restores the host-side state of the virtio-net device.
-// mem must be the fully restored guest memory for this machine.
-func (v *Net) SetState(s *migration.NetState, mem []byte) {
-	if len(s.HdrBytes) > 0 {
-		sz := int(unsafe.Sizeof(v.Hdr))
-		if len(s.HdrBytes) >= sz {
-			copy(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), sz), s.HdrBytes[:sz])
-		}
+func (v *Net) SetState(s *migration.NetState, mem []byte) error {
+	header := unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr))
+	if err := restoreQueues(mem, v.VirtQueue[:], s.QueuePhysAddr[:], header, s.HdrBytes); err != nil {
+		return err
 	}
-
 	v.Mem = mem
 	v.LastAvailIdx = s.LastAvailIdx
-
-	for i, pa := range s.QueuePhysAddr {
-		if pa != 0 {
-			v.VirtQueue[i] = (*VirtQueue)(unsafe.Pointer(&mem[pa]))
-		}
-	}
+	return nil
 }
 
 func NewNet(irq uint8, irqInjector IRQInjector, tap io.ReadWriter, mem []byte) *Net {

@@ -116,6 +116,14 @@ func TestParseBootArgsWithDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if c.Dev != "/dev/kvm" {
+		t.Error("invalid kvm path")
+	}
+
+	if c.Kernel != "./bzImage" {
+		t.Error("invalid kernel image path")
+	}
+
 	if c.Initrd != "" {
 		t.Error("invalid initrd path")
 	}

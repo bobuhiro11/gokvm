@@ -1,6 +1,10 @@
 package kvm
 
-import "unsafe"
+import (
+	"fmt"
+	"runtime"
+	"unsafe"
+)
 
 // Regs are registers for both 386 and amd64.
 // In 386 mode, only some of them are used.
@@ -195,5 +199,48 @@ func SetSRegs2(vcpuFd uintptr, sreg *SRegs2) error {
 		IIOW(kvmSetSRegs2, unsafe.Sizeof(SRegs2{})),
 		uintptr(unsafe.Pointer(sreg)))
 
+	return err
+}
+
+const (
+	xsaveSize    = 4096
+	kvmGetXSave  = 0xa4
+	kvmSetXSave  = 0xa5
+	kvmGetXSave2 = 0xcf
+)
+
+// XSAVE includes the legacy x87 and SSE registers. XSAVE2 can also expose
+// state beyond the original 4096-byte Linux ABI buffer.
+func GetXSave(vmFd, vcpuFd uintptr) ([]byte, error) {
+	size, err := CheckExtension(vmFd, CapXSave2)
+	if err != nil {
+		return nil, err
+	}
+	op := uintptr(kvmGetXSave)
+	if size == 0 {
+		size = xsaveSize
+	} else {
+		op = kvmGetXSave2
+	}
+
+	data := make([]byte, size)
+	_, err = Ioctl(vcpuFd, IIOR(op, xsaveSize), uintptr(unsafe.Pointer(&data[0])))
+	runtime.KeepAlive(data)
+	return data, err
+}
+
+func SetXSave(vmFd, vcpuFd uintptr, data []byte) error {
+	size, err := CheckExtension(vmFd, CapXSave2)
+	if err != nil {
+		return err
+	}
+	if size == 0 {
+		size = xsaveSize
+	}
+	if uintptr(len(data)) != size {
+		return fmt.Errorf("XSAVE size %d differs from destination size %d", len(data), size)
+	}
+	_, err = Ioctl(vcpuFd, IIOW(kvmSetXSave, xsaveSize), uintptr(unsafe.Pointer(&data[0])))
+	runtime.KeepAlive(data)
 	return err
 }

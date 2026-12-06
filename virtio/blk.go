@@ -44,6 +44,7 @@ type Blk struct {
 
 	VirtQueue    [1]*VirtQueue
 	Mem          []byte
+	MarkDirty    func(addr, size uint64)
 	LastAvailIdx [1]uint16
 
 	kick      chan interface{}
@@ -117,10 +118,15 @@ func (v *Blk) Read(port uint64, bytes []byte) error {
 	return nil
 }
 
-func (v *Blk) IOThreadEntry() {
+func (v *Blk) Start() {
 	v.threadWG.Add(1)
-	defer v.threadWG.Done()
+	go func() {
+		defer v.threadWG.Done()
+		v.IOThreadEntry()
+	}()
+}
 
+func (v *Blk) IOThreadEntry() {
 	log.Println("virtio-blk: IOThreadEntry started")
 
 	ticker := time.NewTicker(1 * time.Millisecond)
@@ -171,6 +177,10 @@ func (v *Blk) IO() error {
 		return ErrNoTxPacket
 	}
 
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
+	}
+
 	log.Printf("virtio-blk IO: avail=%d last=%d",
 		LoadU16(&availRing.Idx), v.LastAvailIdx[sel])
 
@@ -186,9 +196,11 @@ func (v *Blk) IO() error {
 		usedRing.Ring[uidx%QueueSize].Len = 0
 
 		var buf [3][]byte
+		var addr [3]uint64
 
 		for i := 0; i < 3; i++ {
 			desc := v.VirtQueue[sel].DescTable[descID]
+			addr[i] = desc.Addr
 			buf[i] = v.Mem[desc.Addr : desc.Addr+uint64(desc.Len)]
 
 			usedRing.Ring[uidx%QueueSize].Len += desc.Len
@@ -220,6 +232,9 @@ func (v *Blk) IO() error {
 				int64(blkReq.Sector*SectorSize),
 			)
 
+			if v.MarkDirty != nil {
+				v.MarkDirty(addr[1], uint64(len(data)))
+			}
 			if ioErr == nil {
 				ioErr = v.file.Sync()
 			}
@@ -232,6 +247,9 @@ func (v *Blk) IO() error {
 			buf[2][0] = 0 // VIRTIO_BLK_S_OK
 		}
 
+		if v.MarkDirty != nil {
+			v.MarkDirty(addr[2], 1)
+		}
 		StoreAddU16(&usedRing.Idx, 1)
 		v.LastAvailIdx[sel]++
 	}
@@ -292,57 +310,31 @@ func (v *Blk) Size() uint64 {
 }
 
 func (v *Blk) Close() error {
-	log.Println("virtio-blk: Close called")
 	v.closeOnce.Do(func() { close(v.done) })
-
+	v.threadWG.Wait()
 	return v.file.Close()
 }
 
-// WaitStopped blocks until the IOThread has exited.
-// Call after Close() to ensure the thread is no longer writing to guest memory.
-func (v *Blk) WaitStopped() { v.threadWG.Wait() }
-
-// GetState returns the host-side state of the virtio-blk device.
-// The caller must ensure the I/O thread is not running concurrently.
+// GetState and SetState require the device workers to be stopped.
 func (v *Blk) GetState() *migration.BlkState {
-	s := &migration.BlkState{}
-
-	// Capture header as raw bytes (preserves blank-identifier padding fields).
-	hdrBytes := make([]byte, unsafe.Sizeof(v.Hdr))
-	copy(hdrBytes, unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
-	s.HdrBytes = hdrBytes
-
-	s.LastAvailIdx = v.LastAvailIdx
-
-	// Record the guest physical address of each initialised virtqueue.
-	for i, vq := range v.VirtQueue {
-		if vq != nil {
-			s.QueuePhysAddr[i] = uint64(uintptr(unsafe.Pointer(vq)) - uintptr(unsafe.Pointer(&v.Mem[0])))
+	s := &migration.BlkState{LastAvailIdx: v.LastAvailIdx}
+	s.HdrBytes = bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
+	for i, queue := range v.VirtQueue {
+		if queue != nil {
+			s.QueuePhysAddr[i] = queueAddress(v.Mem, queue)
 		}
 	}
-
 	return s
 }
 
-// SetState restores the host-side state of the virtio-blk device.
-// mem must be the fully restored guest memory for this machine.
-// The caller must ensure the I/O thread is not running concurrently.
-func (v *Blk) SetState(s *migration.BlkState, mem []byte) {
-	if len(s.HdrBytes) > 0 {
-		sz := int(unsafe.Sizeof(v.Hdr))
-		if len(s.HdrBytes) >= sz {
-			copy(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), sz), s.HdrBytes[:sz])
-		}
+func (v *Blk) SetState(s *migration.BlkState, mem []byte) error {
+	header := unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr))
+	if err := restoreQueues(mem, v.VirtQueue[:], s.QueuePhysAddr[:], header, s.HdrBytes); err != nil {
+		return err
 	}
-
 	v.Mem = mem
 	v.LastAvailIdx = s.LastAvailIdx
-
-	for i, pa := range s.QueuePhysAddr {
-		if pa != 0 {
-			v.VirtQueue[i] = (*VirtQueue)(unsafe.Pointer(&mem[pa]))
-		}
-	}
+	return nil
 }
 
 func NewBlk(path string, irq uint8, irqInjector IRQInjector, mem []byte) (*Blk, error) {
@@ -353,6 +345,7 @@ func NewBlk(path string, irq uint8, irqInjector IRQInjector, mem []byte) (*Blk, 
 
 	fileInfo, err := file.Stat()
 	if err != nil {
+		file.Close()
 		return nil, err
 	}
 
