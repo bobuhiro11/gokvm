@@ -177,3 +177,31 @@ func TestParseProbeArgs(t *testing.T) {
 		t.Fatal("probeConfig is nil")
 	}
 }
+
+func TestParseMigrationArgs(t *testing.T) {
+	t.Parallel()
+
+	_, _, incoming, _, err := flag.ParseArgs([]string{"gokvm", "incoming", "-m", "512M", "-t", "tap0"}) //nolint:dogsled
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if incoming == nil || incoming.MemSize != 512<<20 || incoming.TapIfName != "tap0" {
+		t.Fatalf("unexpected incoming config: %#v", incoming)
+	}
+
+	migrateArgs := []string{"gokvm", "migrate", "-s", "/tmp/gokvm.sock", "-to", "localhost:4444"}
+
+	_, _, _, migrate, err := flag.ParseArgs(migrateArgs) //nolint:dogsled
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if migrate == nil || migrate.To != "localhost:4444" || migrate.Sock != "/tmp/gokvm.sock" {
+		t.Fatalf("unexpected migration config: %#v", migrate)
+	}
+
+	if _, _, _, _, err := flag.ParseArgs([]string{"gokvm", "migrate"}); err == nil {
+		t.Fatal("accepted migration without a socket and destination")
+	}
+}

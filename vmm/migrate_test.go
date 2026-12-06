@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"testing"
@@ -164,5 +165,35 @@ func migWaitForPing(t *testing.T, tap string) {
 		}
 
 		time.Sleep(2 * time.Second)
+	}
+}
+
+func TestMigrationControlErrors(t *testing.T) { //nolint:paralleltest
+	v := vmm.New(vmm.Config{})
+
+	path, err := v.StartControlSocket()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { os.Remove(path) })
+
+	for _, command := range []string{"INVALID\n", "MIGRATE localhost:0\n"} {
+		conn, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := io.WriteString(conn, command); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+
+		response, err := io.ReadAll(conn)
+		conn.Close()
+
+		if err != nil || !bytes.HasPrefix(response, []byte("ERROR ")) {
+			t.Fatalf("command %q got %q: %v", command, response, err)
+		}
 	}
 }

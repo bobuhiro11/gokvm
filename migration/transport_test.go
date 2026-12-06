@@ -79,3 +79,32 @@ func TestFullMigrationProtocol(t *testing.T) {
 		t.Fatal("ACK frame has a payload")
 	}
 }
+
+func TestDirtyFrameValidation(t *testing.T) {
+	t.Parallel()
+
+	mem := make([]byte, migration.PageSize)
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		wantErr bool
+	}{
+		{name: "empty"},
+		{name: "short bitmap", payload: []byte{1}, wantErr: true},
+		{name: "short page", payload: []byte{1, 0, 0, 0, 0, 0, 0, 0}, wantErr: true},
+		{name: "page outside RAM", payload: []byte{2, 0, 0, 0, 0, 0, 0, 0}, wantErr: true},
+		{name: "extra page data", payload: make([]byte, 9), wantErr: true},
+	} {
+		tc := tc
+
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := &io.LimitedReader{R: bytes.NewReader(tc.payload), N: int64(len(tc.payload))}
+			if err := migration.ReadDirty(r, mem); (err != nil) != tc.wantErr {
+				t.Fatalf("ReadDirty = %v, wanted error: %v", err, tc.wantErr)
+			}
+		})
+	}
+}
