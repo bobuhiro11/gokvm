@@ -199,11 +199,7 @@ func New(kvmPath string, nCpus int, memSize int) (*Machine, error) {
 		return m, err
 	}
 
-	err = kvm.SetUserMemoryRegion(m.vmFd, &kvm.UserspaceMemoryRegion{
-		Slot: 0, Flags: 0, GuestPhysAddr: 0, MemorySize: uint64(memSize),
-		UserspaceAddr: uint64(uintptr(unsafe.Pointer(&m.mem[0]))),
-	})
-	if err != nil {
+	if err := m.registerMemory(); err != nil {
 		return m, err
 	}
 
@@ -428,16 +424,7 @@ func (m *Machine) LoadPVH(kern, initrd *os.File, cmdline string) error {
 
 	copy(m.mem[pvh.PVHInfoStart:], pvhstartinfob)
 
-	if m.serial, err = serial.New(m); err != nil {
-		return err
-	}
-
-	m.AddDevice(&iodev.FWDebug{}) // Port 0x402
-	m.AddDevice(iodev.NewCMOS(0xC000000, 0x0))
-	m.AddDevice(iodev.NewACPIPMTimer())
-	m.initIOPortHandlers()
-
-	return nil
+	return m.initDevices(true)
 }
 
 // LoadLinux loads a bzImage or ELF file, an optional initrd, and
@@ -585,15 +572,7 @@ func (m *Machine) LoadLinux(kernel, initrd io.ReaderAt, params string) error {
 		return err
 	}
 
-	if m.serial, err = serial.New(m); err != nil {
-		return err
-	}
-
-	m.AddDevice(iodev.NewCMOS(0xC000_0000, 0x0))
-	m.AddDevice(&iodev.Noop{Port: 0x80, Psize: 0xA0})
-	m.initIOPortHandlers()
-
-	return nil
+	return m.initDevices(false)
 }
 
 // GetInputChan returns a chan <- byte for serial.
@@ -1319,4 +1298,32 @@ func (m *Machine) GetSerial() *serial.Serial {
 
 func (m *Machine) AddDevice(dev iodev.Device) {
 	m.devices = append(m.devices, dev)
+}
+
+func (m *Machine) registerMemory() error {
+	return kvm.SetUserMemoryRegion(m.vmFd, &kvm.UserspaceMemoryRegion{
+		Slot: 0, Flags: 0, GuestPhysAddr: 0, MemorySize: uint64(len(m.mem)),
+		UserspaceAddr: uint64(uintptr(unsafe.Pointer(&m.mem[0]))),
+	})
+}
+
+// initDevices attaches the legacy I/O devices for Linux or PVH boot.
+func (m *Machine) initDevices(pvhBoot bool) error {
+	var err error
+	if m.serial, err = serial.New(m); err != nil {
+		return err
+	}
+
+	if pvhBoot {
+		m.AddDevice(&iodev.FWDebug{}) // Port 0x402
+		m.AddDevice(iodev.NewCMOS(0xC000000, 0x0))
+		m.AddDevice(iodev.NewACPIPMTimer())
+	} else {
+		m.AddDevice(iodev.NewCMOS(0xC000_0000, 0x0))
+		m.AddDevice(&iodev.Noop{Port: 0x80, Psize: 0xA0})
+	}
+
+	m.initIOPortHandlers()
+
+	return nil
 }
