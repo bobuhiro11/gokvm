@@ -1282,48 +1282,32 @@ func TestGetSetMSRS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ret, err := kvm.CheckExtension(devKVM.Fd(), kvm.CapGETMSRFeatures)
-	if err != nil {
+	// The system MSR list includes feature-dependent registers. Exercise
+	// read/write on architectural MSRs that are available on this vCPU.
+	written := []kvm.MSREntry{
+		{Index: uint32(kvm.MSRIA32SYSENTERCS), Data: 0x10},
+		{Index: uint32(kvm.MSRIA32SYSENTEREIP), Data: 0x1000},
+	}
+	if err := kvm.SetMSRs(vcpuFd, &kvm.MSRS{NMSRs: uint32(len(written)), Entries: written}); err != nil {
 		t.Fatal(err)
 	}
 
-	if int(ret) <= 0 {
-		t.Skipf("Skipping test since CapGETMSRFeatures is disable")
+	got := &kvm.MSRS{NMSRs: uint32(len(written)), Entries: make([]kvm.MSREntry, len(written))}
+	for i, entry := range written {
+		got.Entries[i].Index = entry.Index
 	}
 
-	// Supported msr indices can be obtained using KVM_GET_MSR_INDEX_LIST in a system ioctl.
-	list := kvm.MSRList{}
-
-	// The first time we probe the number of MSRs.
-	if err := kvm.GetMSRIndexList(devKVM.Fd(), &list); !errors.Is(err, syscall.E2BIG) {
+	if err := kvm.GetMSRs(vcpuFd, got); err != nil {
 		t.Fatal(err)
 	}
 
-	// The second time we get the contents of the entries.
-	if err := kvm.GetMSRIndexList(devKVM.Fd(), &list); err != nil {
-		t.Fatal(err)
+	if len(got.Entries) != len(written) {
+		t.Fatalf("read %d MSRs, want %d", len(got.Entries), len(written))
 	}
 
-	msrs := &kvm.MSRS{
-		NMSRs: list.NMSRs,
-	}
-
-	msrs.Entries = make([]kvm.MSREntry, list.NMSRs)
-	for i := 0; i < int(list.NMSRs); i++ {
-		msrs.Entries[i] = kvm.MSREntry{
-			Index: list.Indicies[i],
+	for i, entry := range written {
+		if got.Entries[i] != entry {
+			t.Errorf("MSR[%d] = %#v, want %#v", i, got.Entries[i], entry)
 		}
-	}
-
-	if err := kvm.GetMSRs(vcpuFd, msrs); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, entry := range msrs.Entries {
-		t.Logf("%#v\n", entry)
-	}
-
-	if err := kvm.SetMSRs(vcpuFd, msrs); err != nil {
-		t.Fatal(err)
 	}
 }

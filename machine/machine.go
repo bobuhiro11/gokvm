@@ -138,6 +138,7 @@ var ErrMachineStopped = errors.New("machine stopped")
 
 type Machine struct {
 	kvmFd, vmFd    uintptr
+	kvmFile        *os.File // keeps /dev/kvm fd alive (prevents GC closure)
 	vcpuFds        []uintptr
 	mem            []byte
 	runs           []*kvm.RunData
@@ -179,7 +180,7 @@ func New(kvmPath string, nCpus int, memSize int) (*Machine, error) {
 
 	var err error
 
-	m.kvmFd, m.vmFd, m.vcpuFds, m.runs, err = initVMandVCPU(kvmPath, nCpus)
+	m.kvmFd, m.vmFd, m.vcpuFds, m.runs, err = m.initVMandVCPU(kvmPath, nCpus)
 	if err != nil {
 		return nil, err
 	}
@@ -1090,8 +1091,8 @@ func show(indent string, l ...interface{}) string {
 
 // CPUToFD translates a CPU number to an fd.
 func (m *Machine) CPUToFD(cpu int) (uintptr, error) {
-	if cpu > len(m.vcpuFds) {
-		return 0, fmt.Errorf("cpu %d out of range 0-%d:%w", cpu, len(m.vcpuFds), ErrBadCPU)
+	if cpu < 0 || cpu >= len(m.vcpuFds) {
+		return 0, fmt.Errorf("cpu %d out of range 0-%d:%w", cpu, len(m.vcpuFds)-1, ErrBadCPU)
 	}
 
 	return m.vcpuFds[cpu], nil
@@ -1197,7 +1198,7 @@ func GetReg(r *kvm.Regs, reg x86asm.Reg) (*uint64, error) {
 }
 
 // InitKVM takes care of the general kvm setup without dependencies to runtime target.
-func initVMandVCPU(
+func (m *Machine) initVMandVCPU(
 	kvmPath string,
 	nCpus int,
 ) (uintptr, uintptr, []uintptr, []*kvm.RunData, error) {
@@ -1254,6 +1255,8 @@ func initVMandVCPU(
 
 		runs[cpu] = (*kvm.RunData)(unsafe.Pointer(&r[0]))
 	}
+
+	m.kvmFile = devKVM
 
 	return kvmFd, vmFd, vcpuFds, runs, nil
 }

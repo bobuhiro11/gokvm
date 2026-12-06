@@ -1,0 +1,215 @@
+package machine
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"runtime"
+	"unsafe"
+
+	"github.com/bobuhiro11/gokvm/kvm"
+	"github.com/bobuhiro11/gokvm/migration"
+)
+
+var (
+	errTooManyMSRs  = errors.New("too many MSRs in migration state")
+	errKVMStateSize = errors.New("invalid KVM state size")
+)
+
+// Keep the KVM ABI bytes, including fields that gob would omit.
+func structBytes[T any](v *T) []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(v)), unsafe.Sizeof(*v))
+}
+
+func saveState[T any](fd uintptr, get func(uintptr, *T) error, dst *[]byte) error {
+	var value T
+	if err := get(fd, &value); err != nil {
+		return fmt.Errorf("get KVM state %T: %w", value, err)
+	}
+
+	*dst = bytes.Clone(structBytes(&value))
+
+	return nil
+}
+
+func restoreState[T any](fd uintptr, set func(uintptr, *T) error, src []byte) error {
+	var value T
+	b := structBytes(&value)
+
+	if len(src) != len(b) {
+		return fmt.Errorf("%w: %T: got %d, want %d", errKVMStateSize, value, len(src), len(b))
+	}
+
+	copy(b, src)
+
+	if err := set(fd, &value); err != nil {
+		return fmt.Errorf("set KVM state %T: %w", value, err)
+	}
+
+	return nil
+}
+
+func (m *Machine) SaveCPUState(cpu int) (*migration.VCPUState, error) {
+	fd, err := m.CPUToFD(cpu)
+	if err != nil {
+		return nil, err
+	}
+
+	regs, err := kvm.GetRegs(fd)
+	if err != nil {
+		return nil, err
+	}
+
+	sregs, err := kvm.GetSregs(fd)
+	if err != nil {
+		return nil, err
+	}
+
+	mps := kvm.MPState{}
+
+	if err := kvm.GetMPState(fd, &mps); err != nil {
+		return nil, err
+	}
+
+	state := &migration.VCPUState{
+		Regs: bytes.Clone(structBytes(regs)), Sregs: bytes.Clone(structBytes(sregs)), MPState: mps.State,
+	}
+
+	if err := saveState(fd, kvm.GetLocalAPIC, &state.LAPIC); err != nil {
+		return nil, err
+	}
+
+	if err := saveState(fd, kvm.GetVCPUEvents, &state.Events); err != nil {
+		return nil, err
+	}
+
+	if err := saveState(fd, kvm.GetDebugRegs, &state.DebugRegs); err != nil {
+		return nil, err
+	}
+
+	if err := saveState(fd, kvm.GetXCRS, &state.XCRS); err != nil {
+		return nil, err
+	}
+
+	state.XSave, err = kvm.GetXSave(m.vmFd, fd)
+
+	if err != nil {
+		return nil, err
+	}
+
+	var list kvm.MSRList
+	list.NMSRs = uint32(len(list.Indicies))
+	err = kvm.GetMSRIndexList(m.kvmFd, &list)
+	runtime.KeepAlive(m.kvmFile)
+
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]kvm.MSREntry, list.NMSRs)
+
+	for i := range entries {
+		entries[i].Index = list.Indicies[i]
+	}
+	// KVM stops at the first unreadable MSR. Continue with the remaining ones.
+	for len(entries) != 0 {
+		msrs := kvm.MSRS{NMSRs: uint32(len(entries)), Entries: entries}
+		if err := kvm.GetMSRs(fd, &msrs); err != nil {
+			return nil, err
+		}
+
+		state.MSRs = append(state.MSRs, msrs.Entries...)
+		n := len(msrs.Entries)
+
+		if n == len(entries) {
+			break
+		}
+
+		entries = entries[n+1:]
+	}
+
+	return state, nil
+}
+
+func (m *Machine) RestoreCPUState(cpu int, state *migration.VCPUState) error {
+	fd, err := m.CPUToFD(cpu)
+	if err != nil {
+		return err
+	}
+
+	if err := restoreState(fd, kvm.SetSregs, state.Sregs); err != nil {
+		return err
+	}
+
+	if err := restoreState(fd, kvm.SetRegs, state.Regs); err != nil {
+		return err
+	}
+
+	if len(state.MSRs) > len(kvm.MSRList{}.Indicies) {
+		return errTooManyMSRs
+	}
+
+	msrs := kvm.MSRS{NMSRs: uint32(len(state.MSRs)), Entries: state.MSRs}
+
+	if err := kvm.SetMSRs(fd, &msrs); err != nil {
+		return err
+	}
+
+	if err := restoreState(fd, kvm.SetLocalAPIC, state.LAPIC); err != nil {
+		return err
+	}
+
+	if err := restoreState(fd, kvm.SetVCPUEvents, state.Events); err != nil {
+		return err
+	}
+
+	if err := kvm.SetMPState(fd, &kvm.MPState{State: state.MPState}); err != nil {
+		return err
+	}
+
+	if err := restoreState(fd, kvm.SetDebugRegs, state.DebugRegs); err != nil {
+		return err
+	}
+
+	if err := restoreState(fd, kvm.SetXCRS, state.XCRS); err != nil {
+		return err
+	}
+
+	return kvm.SetXSave(m.vmFd, fd, state.XSave)
+}
+
+func (m *Machine) SaveVMState() (*migration.VMState, error) {
+	state := &migration.VMState{}
+	if err := saveState(m.vmFd, kvm.GetClock, &state.Clock); err != nil {
+		return nil, err
+	}
+
+	for i := range state.IRQChips {
+		chip := kvm.IRQChip{ChipID: uint32(i)}
+		if err := kvm.GetIRQChip(m.vmFd, &chip); err != nil {
+			return nil, err
+		}
+
+		state.IRQChips[i] = bytes.Clone(structBytes(&chip))
+	}
+
+	if err := saveState(m.vmFd, kvm.GetPIT2, &state.PIT2); err != nil {
+		return nil, err
+	}
+
+	return state, nil
+}
+
+func (m *Machine) RestoreVMState(state *migration.VMState) error {
+	if err := restoreState(m.vmFd, kvm.SetClock, state.Clock); err != nil {
+		return err
+	}
+
+	for _, src := range state.IRQChips {
+		if err := restoreState(m.vmFd, kvm.SetIRQChip, src); err != nil {
+			return err
+		}
+	}
+
+	return restoreState(m.vmFd, kvm.SetPIT2, state.PIT2)
+}
