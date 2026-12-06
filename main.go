@@ -16,29 +16,7 @@ func main() {
 	}
 
 	if bootArgs != nil {
-		c := &vmm.Config{
-			Dev:        bootArgs.Dev,
-			Kernel:     bootArgs.Kernel,
-			Initrd:     bootArgs.Initrd,
-			Params:     bootArgs.Params,
-			TapIfName:  bootArgs.TapIfName,
-			Disk:       bootArgs.Disk,
-			NCPUs:      bootArgs.NCPUs,
-			MemSize:    bootArgs.MemSize,
-			TraceCount: bootArgs.TraceCount,
-		}
-
-		vmm := vmm.New(*c)
-
-		if err := vmm.Init(); err != nil {
-			log.Fatal(err)
-		}
-
-		if err := vmm.Setup(); err != nil {
-			log.Fatal(err)
-		}
-
-		if err := vmm.Boot(); err != nil {
+		if err := bootVM(bootArgs); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -52,4 +30,30 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+}
+
+func bootVM(bootArgs *flag.BootArgs) error {
+	c := &vmm.Config{
+		Dev:        bootArgs.Dev,
+		Kernel:     bootArgs.Kernel,
+		Initrd:     bootArgs.Initrd,
+		Params:     bootArgs.Params,
+		TapIfName:  bootArgs.TapIfName,
+		Disk:       bootArgs.Disk,
+		NCPUs:      bootArgs.NCPUs,
+		MemSize:    bootArgs.MemSize,
+		TraceCount: bootArgs.TraceCount,
+	}
+
+	vmm := vmm.New(*c)
+
+	if err := vmm.Init(); err != nil {
+		return err
+	}
+
+	if err := vmm.Setup(); err != nil {
+		return err
+	}
+
+	return vmm.Boot()
 }
