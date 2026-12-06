@@ -5,14 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"time"
 	"unsafe"
 
+	"github.com/bobuhiro11/gokvm/iodev"
 	"github.com/bobuhiro11/gokvm/kvm"
 	"github.com/bobuhiro11/gokvm/migration"
+	"github.com/bobuhiro11/gokvm/virtio"
 )
 
 var (
 	errTooManyMSRs  = errors.New("too many MSRs in migration state")
+	errCMOSSize     = errors.New("invalid CMOS state size")
+	errPMTimerState = errors.New("invalid ACPI PM timer state")
 	errKVMStateSize = errors.New("invalid KVM state size")
 )
 
@@ -212,4 +217,87 @@ func (m *Machine) RestoreVMState(state *migration.VMState) error {
 	}
 
 	return restoreState(m.vmFd, kvm.SetPIT2, state.PIT2)
+}
+
+func (m *Machine) SaveDeviceState() migration.DeviceState {
+	var ds migration.DeviceState
+	ds.PCIAddress, ds.PCIBAR0Probe = m.pci.ConfigState()
+
+	for _, dev := range m.devices {
+		switch d := dev.(type) {
+		case *iodev.CMOS:
+			ds.CMOSIndex, ds.CMOSData = d.Index, bytes.Clone(d.Data)
+		case *iodev.ACPIPMTimer:
+			ds.PVH = true
+			ds.PMTimerElapsed = time.Since(d.Start)
+		}
+	}
+
+	if m.serial != nil {
+		ds.Serial = m.serial.GetState()
+	}
+
+	for _, dev := range m.pci.Devices {
+		switch d := dev.(type) {
+		case *virtio.Net:
+			ds.Net = d.GetState()
+		case *virtio.Blk:
+			ds.Blk = d.GetState()
+		}
+	}
+
+	return ds
+}
+
+func (m *Machine) RestoreDeviceState(ds *migration.DeviceState) error {
+	m.pci.RestoreConfigState(ds.PCIAddress, ds.PCIBAR0Probe)
+
+	for _, dev := range m.devices {
+		switch d := dev.(type) {
+		case *iodev.CMOS:
+			if ds.CMOSData == nil {
+				continue
+			}
+
+			if len(ds.CMOSData) != len(d.Data) {
+				return errCMOSSize
+			}
+
+			d.Index = ds.CMOSIndex
+			copy(d.Data, ds.CMOSData)
+		case *iodev.ACPIPMTimer:
+			if ds.PMTimerElapsed < 0 {
+				return errPMTimerState
+			}
+
+			d.Start = time.Now().Add(-ds.PMTimerElapsed)
+		}
+	}
+
+	if m.serial != nil {
+		if err := m.serial.SetState(ds.Serial); err != nil {
+			return err
+		}
+	}
+
+	for _, dev := range m.pci.Devices {
+		var err error
+
+		switch d := dev.(type) {
+		case *virtio.Net:
+			if ds.Net != nil {
+				err = d.SetState(ds.Net, m.mem)
+			}
+		case *virtio.Blk:
+			if ds.Blk != nil {
+				err = d.SetState(ds.Blk, m.mem)
+			}
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/bobuhiro11/gokvm/migration"
 	"github.com/bobuhiro11/gokvm/pci"
 )
 
@@ -47,6 +48,7 @@ type Net struct {
 	rxKick    chan os.Signal
 	done      chan struct{}
 	closeOnce sync.Once
+	threadWG  sync.WaitGroup // tracks TxThread + RxThread goroutines
 
 	irq         uint8
 	IRQInjector IRQInjector
@@ -205,6 +207,19 @@ func (v *Net) Rx() error {
 	return v.IRQInjector.InjectVirtioNetIRQ()
 }
 
+func (v *Net) Start() {
+	v.threadWG.Add(2)
+
+	go func() {
+		defer v.threadWG.Done()
+		v.TxThreadEntry()
+	}()
+	go func() {
+		defer v.threadWG.Done()
+		v.RxThreadEntry()
+	}()
+}
+
 func (v *Net) TxThreadEntry() {
 	log.Println("virtio-net: TxThreadEntry started")
 
@@ -337,14 +352,42 @@ func (v *Net) Size() uint64 {
 }
 
 func (v *Net) Close() error {
-	log.Println("virtio-net: Close called")
-	signal.Stop(v.rxKick)
+	var err error
 
-	v.closeOnce.Do(func() { close(v.done) })
+	v.closeOnce.Do(func() {
+		signal.Stop(v.rxKick)
+		close(v.done)
+		v.threadWG.Wait()
+		if c, ok := v.tap.(io.Closer); ok {
+			err = c.Close()
+		}
+	})
 
-	if c, ok := v.tap.(io.Closer); ok {
-		return c.Close()
+	return err
+}
+
+// GetState and SetState require the device workers to be stopped.
+func (v *Net) GetState() *migration.NetState {
+	s := &migration.NetState{LastAvailIdx: v.LastAvailIdx}
+	s.HdrBytes = bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
+
+	for i, queue := range v.VirtQueue {
+		if queue != nil {
+			s.QueuePhysAddr[i] = queueAddress(v.Mem, queue)
+		}
 	}
+
+	return s
+}
+
+func (v *Net) SetState(s *migration.NetState, mem []byte) error {
+	header := unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr))
+	if err := restoreQueues(mem, v.VirtQueue[:], s.QueuePhysAddr[:], header, s.HdrBytes); err != nil {
+		return err
+	}
+
+	v.Mem = mem
+	v.LastAvailIdx = s.LastAvailIdx
 
 	return nil
 }
