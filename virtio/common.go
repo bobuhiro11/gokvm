@@ -74,6 +74,10 @@ func queueAddress(mem []byte, queue *VirtQueue) uint64 {
 	return uint64(uintptr(unsafe.Pointer(queue)) - uintptr(unsafe.Pointer(&mem[0])))
 }
 
+func markQueueDirty(mark func(uint64, uint64), mem []byte, queue *VirtQueue) {
+	mark(queueAddress(mem, queue), uint64(unsafe.Sizeof(*queue)))
+}
+
 func restoreQueues(mem []byte, queues []*VirtQueue, addresses []uint64, header, savedHeader []byte) error {
 	if len(savedHeader) != len(header) {
 		return errMigrationHeader

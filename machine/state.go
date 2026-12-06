@@ -301,3 +301,73 @@ func (m *Machine) RestoreDeviceState(ds *migration.DeviceState) error {
 
 	return nil
 }
+
+func (m *Machine) registerMemory(logDirty bool) error {
+	region := kvm.UserspaceMemoryRegion{
+		Slot:          0,
+		MemorySize:    uint64(len(m.mem)),
+		UserspaceAddr: uint64(uintptr(unsafe.Pointer(&m.mem[0]))),
+	}
+	if logDirty {
+		region.SetMemLogDirtyPages()
+	}
+
+	return kvm.SetUserMemoryRegion(m.vmFd, &region)
+}
+
+func (m *Machine) EnableDirtyTracking() error {
+	if err := m.registerMemory(true); err != nil {
+		return err
+	}
+
+	m.dirtyMu.Lock()
+	m.hostDirty = make([]uint64, (len(m.mem)/migration.PageSize+63)/64)
+	m.dirtyMu.Unlock()
+
+	return nil
+}
+
+func (m *Machine) DisableDirtyTracking() error {
+	m.dirtyMu.Lock()
+	m.hostDirty = nil
+	m.dirtyMu.Unlock()
+
+	return m.registerMemory(false)
+}
+
+// KVM tracks guest writes. Virtio marks the ranges it writes from userspace.
+func (m *Machine) markHostDirty(addr, size uint64) {
+	if size == 0 {
+		return
+	}
+
+	m.dirtyMu.Lock()
+	defer m.dirtyMu.Unlock()
+
+	if m.hostDirty == nil {
+		return
+	}
+
+	for page := addr / migration.PageSize; page <= (addr+size-1)/migration.PageSize; page++ {
+		m.hostDirty[page/64] |= 1 << (page % 64)
+	}
+}
+
+func (m *Machine) GetAndClearDirtyBitmap() ([]uint64, error) {
+	bitmap := make([]uint64, (len(m.mem)/migration.PageSize+63)/64)
+	dl := kvm.DirtyLog{Slot: 0, BitMap: uint64(uintptr(unsafe.Pointer(&bitmap[0])))}
+
+	if err := kvm.GetDirtyLog(m.vmFd, &dl); err != nil {
+		return nil, err
+	}
+
+	m.dirtyMu.Lock()
+	defer m.dirtyMu.Unlock()
+
+	for i, word := range m.hostDirty {
+		bitmap[i] |= word
+		m.hostDirty[i] = 0
+	}
+
+	return bitmap, nil
+}

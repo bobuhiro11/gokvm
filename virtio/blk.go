@@ -44,6 +44,7 @@ type Blk struct {
 
 	VirtQueue    [1]*VirtQueue
 	Mem          []byte
+	MarkDirty    func(addr, size uint64)
 	LastAvailIdx [1]uint16
 
 	kick      chan interface{}
@@ -177,6 +178,10 @@ func (v *Blk) IO() error {
 		return ErrNoTxPacket
 	}
 
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
+	}
+
 	log.Printf("virtio-blk IO: avail=%d last=%d",
 		LoadU16(&availRing.Idx), v.LastAvailIdx[sel])
 
@@ -193,8 +198,11 @@ func (v *Blk) IO() error {
 
 		var buf [3][]byte
 
+		var addr [3]uint64
+
 		for i := 0; i < 3; i++ {
 			desc := v.VirtQueue[sel].DescTable[descID]
+			addr[i] = desc.Addr
 			buf[i] = v.Mem[desc.Addr : desc.Addr+uint64(desc.Len)]
 
 			usedRing.Ring[uidx%QueueSize].Len += desc.Len
@@ -226,6 +234,9 @@ func (v *Blk) IO() error {
 				int64(blkReq.Sector*SectorSize),
 			)
 
+			if v.MarkDirty != nil {
+				v.MarkDirty(addr[1], uint64(len(data)))
+			}
 			if ioErr == nil {
 				ioErr = v.file.Sync()
 			}
@@ -236,6 +247,10 @@ func (v *Blk) IO() error {
 			buf[2][0] = 1 // VIRTIO_BLK_S_IOERR
 		} else {
 			buf[2][0] = 0 // VIRTIO_BLK_S_OK
+		}
+
+		if v.MarkDirty != nil {
+			v.MarkDirty(addr[2], 1)
 		}
 
 		StoreAddU16(&usedRing.Idx, 1)

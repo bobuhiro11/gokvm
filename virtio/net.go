@@ -40,6 +40,7 @@ type Net struct {
 
 	VirtQueue    [2]*VirtQueue
 	Mem          []byte
+	MarkDirty    func(addr, size uint64)
 	LastAvailIdx [2]uint16
 
 	tap io.ReadWriter
@@ -157,6 +158,10 @@ func (v *Net) Rx() error {
 		return ErrNoRxBuf
 	}
 
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
+	}
+
 	const NONE = uint16(256)
 	headDescID := NONE
 	prevDescID := NONE
@@ -185,6 +190,10 @@ func (v *Net) Rx() error {
 		}
 
 		copy(v.Mem[desc.Addr:desc.Addr+uint64(l)], packet[:l])
+
+		if v.MarkDirty != nil {
+			v.MarkDirty(desc.Addr, uint64(l))
+		}
 
 		packet = packet[l:]
 		desc.Len = l
@@ -259,6 +268,10 @@ func (v *Net) Tx() error {
 
 	if v.LastAvailIdx[sel] == LoadU16(&availRing.Idx) {
 		return ErrNoTxPacket
+	}
+
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
 	}
 
 	for v.LastAvailIdx[sel] != LoadU16(&availRing.Idx) {

@@ -152,6 +152,8 @@ type Machine struct {
 	vcpuWG         sync.WaitGroup
 	vcpuTIDs       []int32
 	devicesOnce    sync.Once
+	dirtyMu        sync.Mutex
+	hostDirty      []uint64
 }
 
 func (m *Machine) Close() error {
@@ -252,7 +254,7 @@ func New(kvmPath string, nCpus int, memSize int) (*Machine, error) {
 		return m, err
 	}
 
-	if err := m.registerMemory(); err != nil {
+	if err := m.registerMemory(false); err != nil {
 		return m, err
 	}
 
@@ -274,6 +276,7 @@ func (m *Machine) AddTapIf(tapIfName string) error {
 
 	v := virtio.NewNet(virtioNetIRQ, m, t, m.mem)
 
+	v.MarkDirty = m.markHostDirty
 	// 00:01.0 for Virtio net
 	m.pci.Devices = append(m.pci.Devices, v)
 
@@ -286,6 +289,7 @@ func (m *Machine) AddDisk(diskPath string) error {
 		return err
 	}
 
+	v.MarkDirty = m.markHostDirty
 	// 00:02.0 for Virtio blk
 	m.pci.Devices = append(m.pci.Devices, v)
 
@@ -1377,13 +1381,6 @@ func (m *Machine) GetSerial() *serial.Serial {
 
 func (m *Machine) AddDevice(dev iodev.Device) {
 	m.devices = append(m.devices, dev)
-}
-
-func (m *Machine) registerMemory() error {
-	return kvm.SetUserMemoryRegion(m.vmFd, &kvm.UserspaceMemoryRegion{
-		Slot: 0, Flags: 0, GuestPhysAddr: 0, MemorySize: uint64(len(m.mem)),
-		UserspaceAddr: uint64(uintptr(unsafe.Pointer(&m.mem[0]))),
-	})
 }
 
 // InitDevices attaches the legacy I/O devices for Linux or PVH boot.
