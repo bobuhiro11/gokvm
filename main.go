@@ -1,7 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 
 	"github.com/bobuhiro11/gokvm/flag"
@@ -10,7 +13,7 @@ import (
 )
 
 func main() {
-	bootArgs, probeArgs, err := flag.ParseArgs(os.Args)
+	bootArgs, probeArgs, incomingArgs, migrateArgs, err := flag.ParseArgs(os.Args)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -27,6 +30,41 @@ func main() {
 		}
 
 		if err := probe.CPUID(); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	if incomingArgs != nil {
+		c := vmm.Config{
+			Dev:       incomingArgs.Dev,
+			NCPUs:     incomingArgs.NCPUs,
+			MemSize:   incomingArgs.MemSize,
+			TapIfName: incomingArgs.TapIfName,
+			Disk:      incomingArgs.Disk,
+		}
+
+		v := vmm.New(c)
+
+		if err := v.Incoming(incomingArgs.Listen); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	if migrateArgs != nil {
+		conn, err := net.Dial("unix", migrateArgs.Sock)
+		if err != nil {
+			log.Fatalf("connect to control socket %s: %v", migrateArgs.Sock, err)
+		}
+
+		if _, err := fmt.Fprintf(conn, "MIGRATE %s\n", migrateArgs.To); err != nil {
+			conn.Close()
+			log.Fatal(err)
+		}
+
+		_, err = io.Copy(os.Stdout, conn)
+		conn.Close()
+
+		if err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -53,6 +91,14 @@ func bootVM(bootArgs *flag.BootArgs) error {
 
 	if err := vmm.Setup(); err != nil {
 		return err
+	}
+
+	sockPath, err := vmm.StartControlSocket()
+	if err != nil {
+		log.Printf("warning: control socket unavailable: %v", err)
+	} else {
+		defer os.Remove(sockPath)
+		fmt.Printf("control socket: %s\r\n", sockPath)
 	}
 
 	return vmm.Boot()
