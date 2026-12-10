@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 
 	"github.com/bobuhiro11/gokvm/machine"
 	"github.com/bobuhiro11/gokvm/pvh"
@@ -30,12 +31,17 @@ type Config struct {
 type VMM struct {
 	*machine.Machine
 	Config
+
+	migrationMu sync.Mutex
+	cutover     bool
+	migrated    chan struct{}
 }
 
 func New(c Config) *VMM {
 	return &VMM{
-		Machine: nil,
-		Config:  c,
+		Machine:  nil,
+		Config:   c,
+		migrated: make(chan struct{}),
 	}
 }
 
@@ -120,7 +126,9 @@ func (v *VMM) Boot() error {
 
 	if !term.IsTerminal() {
 		fmt.Fprintln(os.Stderr, "this is not terminal and does not accept input")
-		select {}
+		<-v.migrated
+
+		return nil
 	}
 
 	restoreMode, err := term.SetRawMode()
@@ -129,12 +137,6 @@ func (v *VMM) Boot() error {
 	}
 
 	defer restoreMode()
-
-	if err := v.SingleStep(trace); err != nil {
-		log.Printf("SingleStep(%v): %v", trace, err)
-
-		return err
-	}
 
 	in := bufio.NewReader(os.Stdin)
 
@@ -147,8 +149,22 @@ func (v *VMM) Boot() error {
 
 	fmt.Printf("Waiting for CPUs to exit\r\n")
 
-	if err := g.Wait(); err != nil {
-		log.Print(err)
+	done := make(chan error, 1)
+	go func() { done <- g.Wait() }()
+	select {
+	case <-v.migrated:
+	case err := <-done:
+		v.migrationMu.Lock()
+		cutover := v.cutover
+		v.migrationMu.Unlock()
+
+		if cutover {
+			<-v.migrated
+		}
+
+		if err != nil {
+			log.Print(err)
+		}
 	}
 
 	fmt.Printf("All cpus done\n\r")
