@@ -5,14 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
+	"time"
 	"unsafe"
 
+	"github.com/bobuhiro11/gokvm/iodev"
 	"github.com/bobuhiro11/gokvm/kvm"
 	"github.com/bobuhiro11/gokvm/migration"
+	"github.com/bobuhiro11/gokvm/virtio"
 )
 
 var (
 	errTooManyMSRs  = errors.New("too many MSRs in migration state")
+	errCMOSSize     = errors.New("invalid CMOS state size")
+	errPMTimerState = errors.New("invalid ACPI PM timer state")
 	errKVMStateSize = errors.New("invalid KVM state size")
 )
 
@@ -149,7 +155,7 @@ func (m *Machine) RestoreCPUState(cpu int, state *migration.VCPUState) error {
 		return errTooManyMSRs
 	}
 
-	msrs := kvm.MSRS{NMSRs: uint32(len(state.MSRs)), Entries: state.MSRs}
+	msrs := msrsToRestore(fd, state.MSRs)
 
 	if err := kvm.SetMSRs(fd, &msrs); err != nil {
 		return err
@@ -176,6 +182,28 @@ func (m *Machine) RestoreCPUState(cpu int, state *migration.VCPUState) error {
 	}
 
 	return kvm.SetXSave(m.vmFd, fd, state.XSave)
+}
+
+func msrsToRestore(fd uintptr, entries []kvm.MSREntry) kvm.MSRS {
+	// KVM can report a nonzero IA32_PERF_CAPABILITIES even when our CPUID
+	// disables the PMU, but rejects writing that value. Skip the write only
+	// if the destination already has the saved value.
+	for i, entry := range entries {
+		if entry.Index != uint32(kvm.MSRIA32PERFCAPABILITIES) {
+			continue
+		}
+
+		current := kvm.MSRS{NMSRs: 1, Entries: []kvm.MSREntry{{Index: entry.Index}}}
+		err := kvm.GetMSRs(fd, &current)
+
+		if err == nil && len(current.Entries) == 1 && current.Entries[0].Data == entry.Data {
+			entries = slices.Delete(slices.Clone(entries), i, i+1)
+		}
+
+		break
+	}
+
+	return kvm.MSRS{NMSRs: uint32(len(entries)), Entries: entries}
 }
 
 func (m *Machine) SaveVMState() (*migration.VMState, error) {
@@ -212,4 +240,87 @@ func (m *Machine) RestoreVMState(state *migration.VMState) error {
 	}
 
 	return restoreState(m.vmFd, kvm.SetPIT2, state.PIT2)
+}
+
+func (m *Machine) SaveDeviceState() migration.DeviceState {
+	var ds migration.DeviceState
+	ds.PCIAddress, ds.PCIBAR0Probe = m.pci.ConfigState()
+
+	for _, dev := range m.devices {
+		switch d := dev.(type) {
+		case *iodev.CMOS:
+			ds.CMOSIndex, ds.CMOSData = d.Index, bytes.Clone(d.Data)
+		case *iodev.ACPIPMTimer:
+			ds.PVH = true
+			ds.PMTimerElapsed = time.Since(d.Start)
+		}
+	}
+
+	if m.serial != nil {
+		ds.Serial = m.serial.GetState()
+	}
+
+	for _, dev := range m.pci.Devices {
+		switch d := dev.(type) {
+		case *virtio.Net:
+			ds.Net = d.GetState()
+		case *virtio.Blk:
+			ds.Blk = d.GetState()
+		}
+	}
+
+	return ds
+}
+
+func (m *Machine) RestoreDeviceState(ds *migration.DeviceState) error {
+	m.pci.RestoreConfigState(ds.PCIAddress, ds.PCIBAR0Probe)
+
+	for _, dev := range m.devices {
+		switch d := dev.(type) {
+		case *iodev.CMOS:
+			if ds.CMOSData == nil {
+				continue
+			}
+
+			if len(ds.CMOSData) != len(d.Data) {
+				return errCMOSSize
+			}
+
+			d.Index = ds.CMOSIndex
+			copy(d.Data, ds.CMOSData)
+		case *iodev.ACPIPMTimer:
+			if ds.PMTimerElapsed < 0 {
+				return errPMTimerState
+			}
+
+			d.Start = time.Now().Add(-ds.PMTimerElapsed)
+		}
+	}
+
+	if m.serial != nil {
+		if err := m.serial.SetState(ds.Serial); err != nil {
+			return err
+		}
+	}
+
+	for _, dev := range m.pci.Devices {
+		var err error
+
+		switch d := dev.(type) {
+		case *virtio.Net:
+			if ds.Net != nil {
+				err = d.SetState(ds.Net, m.mem)
+			}
+		case *virtio.Blk:
+			if ds.Blk != nil {
+				err = d.SetState(ds.Blk, m.mem)
+			}
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

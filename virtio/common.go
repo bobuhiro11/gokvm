@@ -1,5 +1,15 @@
 package virtio
 
+import (
+	"errors"
+	"unsafe"
+)
+
+var (
+	errMigrationHeader       = errors.New("invalid virtio migration header")
+	errMigrationQueueAddress = errors.New("invalid virtio migration queue address")
+)
+
 const (
 	// The number of free descriptors in virt queue must exceed
 	// MAX_SKB_FRAGS (16). Otherwise, packet transmission from
@@ -53,4 +63,36 @@ type VirtQueue struct {
 		}
 		availEvent uint16
 	}
+}
+
+func validQueueAddress(mem []byte, addr uint64) bool {
+	return addr == 0 || (addr%4096 == 0 && addr < uint64(len(mem)) &&
+		uint64(len(mem))-addr >= uint64(unsafe.Sizeof(VirtQueue{})))
+}
+
+func queueAddress(mem []byte, queue *VirtQueue) uint64 {
+	return uint64(uintptr(unsafe.Pointer(queue)) - uintptr(unsafe.Pointer(&mem[0])))
+}
+
+func restoreQueues(mem []byte, queues []*VirtQueue, addresses []uint64, header, savedHeader []byte) error {
+	if len(savedHeader) != len(header) {
+		return errMigrationHeader
+	}
+
+	for _, addr := range addresses {
+		if !validQueueAddress(mem, addr) {
+			return errMigrationQueueAddress
+		}
+	}
+
+	for i, addr := range addresses {
+		queues[i] = nil
+		if addr != 0 {
+			queues[i] = (*VirtQueue)(unsafe.Pointer(&mem[addr]))
+		}
+	}
+
+	copy(header, savedHeader)
+
+	return nil
 }
