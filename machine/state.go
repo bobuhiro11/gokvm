@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -154,7 +155,7 @@ func (m *Machine) RestoreCPUState(cpu int, state *migration.VCPUState) error {
 		return errTooManyMSRs
 	}
 
-	msrs := kvm.MSRS{NMSRs: uint32(len(state.MSRs)), Entries: state.MSRs}
+	msrs := msrsToRestore(fd, state.MSRs)
 
 	if err := kvm.SetMSRs(fd, &msrs); err != nil {
 		return err
@@ -181,6 +182,28 @@ func (m *Machine) RestoreCPUState(cpu int, state *migration.VCPUState) error {
 	}
 
 	return kvm.SetXSave(m.vmFd, fd, state.XSave)
+}
+
+func msrsToRestore(fd uintptr, entries []kvm.MSREntry) kvm.MSRS {
+	// KVM can report a nonzero IA32_PERF_CAPABILITIES even when our CPUID
+	// disables the PMU, but rejects writing that value. Skip the write only
+	// if the destination already has the saved value.
+	for i, entry := range entries {
+		if entry.Index != uint32(kvm.MSRIA32PERFCAPABILITIES) {
+			continue
+		}
+
+		current := kvm.MSRS{NMSRs: 1, Entries: []kvm.MSREntry{{Index: entry.Index}}}
+		err := kvm.GetMSRs(fd, &current)
+
+		if err == nil && len(current.Entries) == 1 && current.Entries[0].Data == entry.Data {
+			entries = slices.Delete(slices.Clone(entries), i, i+1)
+		}
+
+		break
+	}
+
+	return kvm.MSRS{NMSRs: uint32(len(entries)), Entries: entries}
 }
 
 func (m *Machine) SaveVMState() (*migration.VMState, error) {

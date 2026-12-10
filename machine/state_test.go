@@ -2,8 +2,10 @@ package machine_test
 
 import (
 	"os"
+	"slices"
 	"testing"
 
+	"github.com/bobuhiro11/gokvm/kvm"
 	"github.com/bobuhiro11/gokvm/machine"
 	"github.com/bobuhiro11/gokvm/migration"
 )
@@ -50,8 +52,14 @@ func TestMigrationStateRoundTrip(t *testing.T) { //nolint:paralleltest
 		t.Fatal(err)
 	}
 
+	savedMSRs := slices.Clone(cpu.MSRs)
+
 	if err := dst.RestoreCPUState(0, cpu); err != nil {
 		t.Fatal(err)
+	}
+
+	if !slices.Equal(cpu.MSRs, savedMSRs) {
+		t.Fatal("restore modified the saved MSRs")
 	}
 
 	if err := dst.RestoreVMState(vm); err != nil {
@@ -73,6 +81,20 @@ func TestMigrationStateRoundTrip(t *testing.T) { //nolint:paralleltest
 
 	if dstState := dst.SaveDeviceState(); !dstState.PVH || string(dstState.Serial.Input) != "x" {
 		t.Fatalf("device state did not round-trip: %#v", dstState)
+	}
+
+	for i, entry := range savedMSRs {
+		if entry.Index == uint32(kvm.MSRIA32PERFCAPABILITIES) {
+			invalid := *cpu
+			invalid.MSRs = savedMSRs
+			invalid.MSRs[i].Data = ^uint64(0) // Reserved bits set; KVM must reject this write.
+
+			if err := dst.RestoreCPUState(0, &invalid); err == nil {
+				t.Fatal("ignored an invalid IA32_PERF_CAPABILITIES value")
+			}
+
+			break
+		}
 	}
 
 	cpu.Regs = nil
