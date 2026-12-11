@@ -13,6 +13,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/bobuhiro11/gokvm/migration"
 	"github.com/bobuhiro11/gokvm/pci"
 )
 
@@ -39,6 +40,7 @@ type Net struct {
 
 	VirtQueue    [2]*VirtQueue
 	Mem          []byte
+	MarkDirty    func(addr, size uint64)
 	LastAvailIdx [2]uint16
 
 	tap io.ReadWriter
@@ -47,6 +49,7 @@ type Net struct {
 	rxKick    chan os.Signal
 	done      chan struct{}
 	closeOnce sync.Once
+	threadWG  sync.WaitGroup // tracks TxThread + RxThread goroutines
 
 	irq         uint8
 	IRQInjector IRQInjector
@@ -155,6 +158,10 @@ func (v *Net) Rx() error {
 		return ErrNoRxBuf
 	}
 
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
+	}
+
 	const NONE = uint16(256)
 	headDescID := NONE
 	prevDescID := NONE
@@ -184,6 +191,10 @@ func (v *Net) Rx() error {
 
 		copy(v.Mem[desc.Addr:desc.Addr+uint64(l)], packet[:l])
 
+		if v.MarkDirty != nil {
+			v.MarkDirty(desc.Addr, uint64(l))
+		}
+
 		packet = packet[l:]
 		desc.Len = l
 
@@ -203,6 +214,19 @@ func (v *Net) Rx() error {
 	v.Hdr.commonHeader.isr = 0x1
 
 	return v.IRQInjector.InjectVirtioNetIRQ()
+}
+
+func (v *Net) Start() {
+	v.threadWG.Add(2)
+
+	go func() {
+		defer v.threadWG.Done()
+		v.TxThreadEntry()
+	}()
+	go func() {
+		defer v.threadWG.Done()
+		v.RxThreadEntry()
+	}()
 }
 
 func (v *Net) TxThreadEntry() {
@@ -244,6 +268,10 @@ func (v *Net) Tx() error {
 
 	if v.LastAvailIdx[sel] == LoadU16(&availRing.Idx) {
 		return ErrNoTxPacket
+	}
+
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
 	}
 
 	for v.LastAvailIdx[sel] != LoadU16(&availRing.Idx) {
@@ -337,14 +365,42 @@ func (v *Net) Size() uint64 {
 }
 
 func (v *Net) Close() error {
-	log.Println("virtio-net: Close called")
-	signal.Stop(v.rxKick)
+	var err error
 
-	v.closeOnce.Do(func() { close(v.done) })
+	v.closeOnce.Do(func() {
+		signal.Stop(v.rxKick)
+		close(v.done)
+		v.threadWG.Wait()
+		if c, ok := v.tap.(io.Closer); ok {
+			err = c.Close()
+		}
+	})
 
-	if c, ok := v.tap.(io.Closer); ok {
-		return c.Close()
+	return err
+}
+
+// GetState and SetState require the device workers to be stopped.
+func (v *Net) GetState() *migration.NetState {
+	s := &migration.NetState{LastAvailIdx: v.LastAvailIdx}
+	s.HdrBytes = bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
+
+	for i, queue := range v.VirtQueue {
+		if queue != nil {
+			s.QueuePhysAddr[i] = queueAddress(v.Mem, queue)
+		}
 	}
+
+	return s
+}
+
+func (v *Net) SetState(s *migration.NetState, mem []byte) error {
+	header := unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr))
+	if err := restoreQueues(mem, v.VirtQueue[:], s.QueuePhysAddr[:], header, s.HdrBytes); err != nil {
+		return err
+	}
+
+	v.Mem = mem
+	v.LastAvailIdx = s.LastAvailIdx
 
 	return nil
 }

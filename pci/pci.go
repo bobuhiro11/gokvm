@@ -88,6 +88,14 @@ func New(devices ...Device) *PCI {
 	return &PCI{Devices: devices}
 }
 
+func (p *PCI) ConfigState() (uint32, bool) {
+	return uint32(p.addr), p.isBAR0Probe
+}
+
+func (p *PCI) RestoreConfigState(addr uint32, bar0Probe bool) {
+	p.addr, p.isBAR0Probe = address(addr), bar0Probe
+}
+
 func (p *PCI) PciConfDataIn(port uint64, values []byte) error {
 	// offset can be obtained from many source as below:
 	//        (address from IO port 0xcf8) & 0xfc + (IO port address for Data) - 0xCFC

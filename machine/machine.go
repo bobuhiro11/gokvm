@@ -12,6 +12,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -138,6 +139,7 @@ var ErrMachineStopped = errors.New("machine stopped")
 
 type Machine struct {
 	kvmFd, vmFd    uintptr
+	kvmFile        *os.File // keeps /dev/kvm fd alive (prevents GC closure)
 	vcpuFds        []uintptr
 	mem            []byte
 	runs           []*kvm.RunData
@@ -146,24 +148,75 @@ type Machine struct {
 	devices        []iodev.Device
 	ioportHandlers [0x10000][2]func(port uint64, bytes []byte) error
 	stopped        uint32
+	vcpuMu         sync.Mutex
+	vcpuWG         sync.WaitGroup
+	vcpuTIDs       []int32
+	devicesOnce    sync.Once
+	dirtyMu        sync.Mutex
+	hostDirty      []uint64
 }
 
-// Close stops vCPU goroutines and releases PCI device
-// resources (tap FDs, disk FDs, signal registrations).
 func (m *Machine) Close() error {
-	atomic.StoreUint32(&m.stopped, 1)
+	m.PauseAndWait()
+	_ = m.QuiesceDevices()
 
-	for _, r := range m.runs {
-		r.ImmediateExit = 1
+	return nil
+}
+
+func (m *Machine) Mem() []byte { return m.mem }
+
+func (m *Machine) QuiesceDevices() error {
+	if m.serial != nil {
+		m.serial.Quiesce()
 	}
+
+	var err error
 
 	for _, d := range m.pci.Devices {
 		if c, ok := d.(io.Closer); ok {
-			c.Close()
+			err = errors.Join(err, c.Close())
 		}
 	}
 
-	return nil
+	return err
+}
+
+func (m *Machine) PauseAndWait() {
+	m.vcpuMu.Lock()
+	atomic.StoreUint32(&m.stopped, 1)
+
+	for i, r := range m.runs {
+		r.ImmediateExit = 1
+
+		if tid := atomic.LoadInt32(&m.vcpuTIDs[i]); tid != 0 {
+			_ = syscall.Tgkill(os.Getpid(), int(tid), syscall.SIGURG)
+		}
+	}
+	m.vcpuMu.Unlock()
+	m.vcpuWG.Wait()
+}
+
+func (m *Machine) startVCPU() bool {
+	m.vcpuMu.Lock()
+	defer m.vcpuMu.Unlock()
+
+	if atomic.LoadUint32(&m.stopped) != 0 {
+		return false
+	}
+
+	m.devicesOnce.Do(func() {
+		for _, dev := range m.pci.Devices {
+			switch d := dev.(type) {
+			case *virtio.Blk:
+				d.Start()
+			case *virtio.Net:
+				d.Start()
+			}
+		}
+	})
+	m.vcpuWG.Add(1)
+
+	return true
 }
 
 // New creates a new KVM. This includes opening the kvm device, creating VM, creating
@@ -179,10 +232,12 @@ func New(kvmPath string, nCpus int, memSize int) (*Machine, error) {
 
 	var err error
 
-	m.kvmFd, m.vmFd, m.vcpuFds, m.runs, err = initVMandVCPU(kvmPath, nCpus)
+	m.kvmFd, m.vmFd, m.vcpuFds, m.runs, err = m.initVMandVCPU(kvmPath, nCpus)
 	if err != nil {
 		return nil, err
 	}
+
+	m.vcpuTIDs = make([]int32, nCpus)
 
 	// initCPUIDs here manually
 	for cpuNr := range m.runs {
@@ -199,7 +254,7 @@ func New(kvmPath string, nCpus int, memSize int) (*Machine, error) {
 		return m, err
 	}
 
-	if err := m.registerMemory(); err != nil {
+	if err := m.registerMemory(false); err != nil {
 		return m, err
 	}
 
@@ -220,8 +275,8 @@ func (m *Machine) AddTapIf(tapIfName string) error {
 	}
 
 	v := virtio.NewNet(virtioNetIRQ, m, t, m.mem)
-	go v.TxThreadEntry()
-	go v.RxThreadEntry()
+
+	v.MarkDirty = m.markHostDirty
 	// 00:01.0 for Virtio net
 	m.pci.Devices = append(m.pci.Devices, v)
 
@@ -234,7 +289,7 @@ func (m *Machine) AddDisk(diskPath string) error {
 		return err
 	}
 
-	go v.IOThreadEntry()
+	v.MarkDirty = m.markHostDirty
 	// 00:02.0 for Virtio blk
 	m.pci.Devices = append(m.pci.Devices, v)
 
@@ -424,7 +479,7 @@ func (m *Machine) LoadPVH(kern, initrd *os.File, cmdline string) error {
 
 	copy(m.mem[pvh.PVHInfoStart:], pvhstartinfob)
 
-	return m.initDevices(true)
+	return m.InitDevices(true)
 }
 
 // LoadLinux loads a bzImage or ELF file, an optional initrd, and
@@ -572,7 +627,7 @@ func (m *Machine) LoadLinux(kernel, initrd io.ReaderAt, params string) error {
 		return err
 	}
 
-	return m.initDevices(false)
+	return m.InitDevices(false)
 }
 
 // GetInputChan returns a chan <- byte for serial.
@@ -807,6 +862,15 @@ func (m *Machine) SingleStep(onoff bool) error {
 // RunInfiniteLoop runs the guest cpu until there is an error.
 // If the error is ErrExitDebug, this function can be called again.
 func (m *Machine) RunInfiniteLoop(cpu int) error {
+	if !m.startVCPU() {
+		return ErrMachineStopped
+	}
+	defer m.vcpuWG.Done()
+
+	return m.runInfiniteLoop(cpu)
+}
+
+func (m *Machine) runInfiniteLoop(cpu int) error {
 	// https://www.kernel.org/doc/Documentation/virtual/kvm/api.txt
 	// - vcpu ioctls: These query and set attributes that control the operation
 	//   of a single virtual cpu.
@@ -823,6 +887,12 @@ func (m *Machine) RunInfiniteLoop(cpu int) error {
 	//   was used to create the VM.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+
+	// SIGURG wakes a vCPU blocked in KVM_RUN (for example, on HLT).
+	tid, _, _ := syscall.Syscall(syscall.SYS_GETTID, 0, 0, 0)
+	atomic.StoreInt32(&m.vcpuTIDs[cpu], int32(tid))
+
+	defer atomic.StoreInt32(&m.vcpuTIDs[cpu], 0)
 
 	for {
 		isContinue, err := m.RunOnce(cpu)
@@ -847,12 +917,18 @@ func (m *Machine) RunOnce(cpu int) (bool, error) {
 		return false, err
 	}
 
-	_ = kvm.Run(fd)
+	// Re-enter KVM_RUN after servicing an I/O exit, even during pause.
+	// KVM completes pending I/O before honoring immediate_exit.
+	if err := kvm.Run(fd); err != nil {
+		if atomic.LoadUint32(&m.stopped) != 0 {
+			return false, ErrMachineStopped
+		}
 
-	if atomic.LoadUint32(&m.stopped) != 0 {
-		log.Printf("RunOnce: stopped flag set, exiting")
+		if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) {
+			return true, nil
+		}
 
-		return false, ErrMachineStopped
+		return false, err
 	}
 
 	exit := kvm.ExitType(m.runs[cpu].ExitReason)
@@ -1090,8 +1166,8 @@ func show(indent string, l ...interface{}) string {
 
 // CPUToFD translates a CPU number to an fd.
 func (m *Machine) CPUToFD(cpu int) (uintptr, error) {
-	if cpu > len(m.vcpuFds) {
-		return 0, fmt.Errorf("cpu %d out of range 0-%d:%w", cpu, len(m.vcpuFds), ErrBadCPU)
+	if cpu < 0 || cpu >= len(m.vcpuFds) {
+		return 0, fmt.Errorf("cpu %d out of range 0-%d:%w", cpu, len(m.vcpuFds)-1, ErrBadCPU)
 	}
 
 	return m.vcpuFds[cpu], nil
@@ -1197,7 +1273,7 @@ func GetReg(r *kvm.Regs, reg x86asm.Reg) (*uint64, error) {
 }
 
 // InitKVM takes care of the general kvm setup without dependencies to runtime target.
-func initVMandVCPU(
+func (m *Machine) initVMandVCPU(
 	kvmPath string,
 	nCpus int,
 ) (uintptr, uintptr, []uintptr, []*kvm.RunData, error) {
@@ -1255,10 +1331,17 @@ func initVMandVCPU(
 		runs[cpu] = (*kvm.RunData)(unsafe.Pointer(&r[0]))
 	}
 
+	m.kvmFile = devKVM
+
 	return kvmFd, vmFd, vcpuFds, runs, nil
 }
 
 func (m *Machine) VCPU(stdout io.Writer, cpu, traceCount int) error {
+	if !m.startVCPU() {
+		return ErrMachineStopped
+	}
+	defer m.vcpuWG.Done()
+
 	trace := traceCount > 0
 
 	var err error
@@ -1266,7 +1349,7 @@ func (m *Machine) VCPU(stdout io.Writer, cpu, traceCount int) error {
 	// exit this loop after a certain number of instructions
 	// were run.
 	for tc := 0; ; tc++ {
-		err = m.RunInfiniteLoop(cpu)
+		err = m.runInfiniteLoop(cpu)
 		if err == nil {
 			continue
 		}
@@ -1279,7 +1362,7 @@ func (m *Machine) VCPU(stdout io.Writer, cpu, traceCount int) error {
 			fmt.Fprintf(stdout, "Setting trace to %v:%v", trace, err)
 		}
 
-		if tc%traceCount != 0 {
+		if !trace || tc%traceCount != 0 {
 			continue
 		}
 
@@ -1300,15 +1383,8 @@ func (m *Machine) AddDevice(dev iodev.Device) {
 	m.devices = append(m.devices, dev)
 }
 
-func (m *Machine) registerMemory() error {
-	return kvm.SetUserMemoryRegion(m.vmFd, &kvm.UserspaceMemoryRegion{
-		Slot: 0, Flags: 0, GuestPhysAddr: 0, MemorySize: uint64(len(m.mem)),
-		UserspaceAddr: uint64(uintptr(unsafe.Pointer(&m.mem[0]))),
-	})
-}
-
-// initDevices attaches the legacy I/O devices for Linux or PVH boot.
-func (m *Machine) initDevices(pvhBoot bool) error {
+// InitDevices attaches the legacy I/O devices for Linux or PVH boot.
+func (m *Machine) InitDevices(pvhBoot bool) error {
 	var err error
 	if m.serial, err = serial.New(m); err != nil {
 		return err

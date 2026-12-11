@@ -181,7 +181,7 @@ func TestBlkIOStatusByte(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	vq := virtio.VirtQueue{}
+	vq := (*virtio.VirtQueue)(unsafe.Pointer(&mem[0x4000]))
 	vq.AvailRing.Idx = 1
 
 	// desc[0]: BlkReq header (16 bytes)
@@ -206,10 +206,16 @@ func TestBlkIOStatusByte(t *testing.T) {
 
 	mem[0x3000] = 0xB8 // poison like machine.New()
 
-	v.VirtQueue[0] = &vq
+	v.VirtQueue[0] = vq
+	dirty := make(map[uint64]uint64)
+	v.MarkDirty = func(addr, size uint64) { dirty[addr] = size }
 
 	if err := v.IO(); err != nil {
 		t.Fatal(err)
+	}
+
+	if dirty[0x2000] != 512 || dirty[0x3000] != 1 || dirty[0x4000] != uint64(unsafe.Sizeof(*vq)) {
+		t.Fatalf("missing dirty ranges for read data, status, or virtqueue: %v", dirty)
 	}
 
 	// Status must be VIRTIO_BLK_S_OK (0).

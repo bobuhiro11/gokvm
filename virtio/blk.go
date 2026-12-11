@@ -9,6 +9,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/bobuhiro11/gokvm/migration"
 	"github.com/bobuhiro11/gokvm/pci"
 )
 
@@ -43,11 +44,13 @@ type Blk struct {
 
 	VirtQueue    [1]*VirtQueue
 	Mem          []byte
+	MarkDirty    func(addr, size uint64)
 	LastAvailIdx [1]uint16
 
 	kick      chan interface{}
 	done      chan struct{}
 	closeOnce sync.Once
+	threadWG  sync.WaitGroup // tracks IOThread goroutine
 
 	irq         uint8
 	IRQInjector IRQInjector
@@ -115,6 +118,15 @@ func (v *Blk) Read(port uint64, bytes []byte) error {
 	return nil
 }
 
+func (v *Blk) Start() {
+	v.threadWG.Add(1)
+
+	go func() {
+		defer v.threadWG.Done()
+		v.IOThreadEntry()
+	}()
+}
+
 func (v *Blk) IOThreadEntry() {
 	log.Println("virtio-blk: IOThreadEntry started")
 
@@ -166,6 +178,10 @@ func (v *Blk) IO() error {
 		return ErrNoTxPacket
 	}
 
+	if v.MarkDirty != nil {
+		defer markQueueDirty(v.MarkDirty, v.Mem, v.VirtQueue[sel])
+	}
+
 	log.Printf("virtio-blk IO: avail=%d last=%d",
 		LoadU16(&availRing.Idx), v.LastAvailIdx[sel])
 
@@ -182,8 +198,11 @@ func (v *Blk) IO() error {
 
 		var buf [3][]byte
 
+		var addr [3]uint64
+
 		for i := 0; i < 3; i++ {
 			desc := v.VirtQueue[sel].DescTable[descID]
+			addr[i] = desc.Addr
 			buf[i] = v.Mem[desc.Addr : desc.Addr+uint64(desc.Len)]
 
 			usedRing.Ring[uidx%QueueSize].Len += desc.Len
@@ -215,6 +234,9 @@ func (v *Blk) IO() error {
 				int64(blkReq.Sector*SectorSize),
 			)
 
+			if v.MarkDirty != nil {
+				v.MarkDirty(addr[1], uint64(len(data)))
+			}
 			if ioErr == nil {
 				ioErr = v.file.Sync()
 			}
@@ -225,6 +247,10 @@ func (v *Blk) IO() error {
 			buf[2][0] = 1 // VIRTIO_BLK_S_IOERR
 		} else {
 			buf[2][0] = 0 // VIRTIO_BLK_S_OK
+		}
+
+		if v.MarkDirty != nil {
+			v.MarkDirty(addr[2], 1)
 		}
 
 		StoreAddU16(&usedRing.Idx, 1)
@@ -287,10 +313,36 @@ func (v *Blk) Size() uint64 {
 }
 
 func (v *Blk) Close() error {
-	log.Println("virtio-blk: Close called")
 	v.closeOnce.Do(func() { close(v.done) })
+	v.threadWG.Wait()
 
 	return v.file.Close()
+}
+
+// GetState and SetState require the device workers to be stopped.
+func (v *Blk) GetState() *migration.BlkState {
+	s := &migration.BlkState{LastAvailIdx: v.LastAvailIdx}
+	s.HdrBytes = bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr)))
+
+	for i, queue := range v.VirtQueue {
+		if queue != nil {
+			s.QueuePhysAddr[i] = queueAddress(v.Mem, queue)
+		}
+	}
+
+	return s
+}
+
+func (v *Blk) SetState(s *migration.BlkState, mem []byte) error {
+	header := unsafe.Slice((*byte)(unsafe.Pointer(&v.Hdr)), unsafe.Sizeof(v.Hdr))
+	if err := restoreQueues(mem, v.VirtQueue[:], s.QueuePhysAddr[:], header, s.HdrBytes); err != nil {
+		return err
+	}
+
+	v.Mem = mem
+	v.LastAvailIdx = s.LastAvailIdx
+
+	return nil
 }
 
 func NewBlk(path string, irq uint8, irqInjector IRQInjector, mem []byte) (*Blk, error) {
@@ -301,6 +353,8 @@ func NewBlk(path string, irq uint8, irqInjector IRQInjector, mem []byte) (*Blk, 
 
 	fileInfo, err := file.Stat()
 	if err != nil {
+		file.Close()
+
 		return nil, err
 	}
 
