@@ -1,4 +1,4 @@
-# gokvm [![CI](https://github.com/bobuhiro11/gokvm/actions/workflows/ci.yml/badge.svg)](https://github.com/bobuhiro11/gokvm/actions/workflows/ci.yml) [![Coverage Status](https://coveralls.io/repos/github/bobuhiro11/gokvm/badge.svg?branch=main)](https://coveralls.io/github/bobuhiro11/gokvm?branch=main) [![code lines](https://sloc.xyz/github/bobuhiro11/gokvm?category=code)](https://sloc.xyz/github/bobuhiro11/gokvm?category=code) [![Go Reference](https://pkg.go.dev/badge/github.com/bobuhiro11/gokvm.svg)](https://pkg.go.dev/github.com/bobuhiro11/gokvm) [![Go Report Card](https://goreportcard.com/badge/github.com/bobuhiro11/gokvm)](https://goreportcard.com/report/github.com/bobuhiro11/gokvm)
+# gokvm [![CI](https://github.com/bobuhiro11/gokvm/actions/workflows/ci.yml/badge.svg)](https://github.com/bobuhiro11/gokvm/actions/workflows/ci.yml) [![Coverage Status](https://coveralls.io/repos/github/bobuhiro11/gokvm/badge.svg?branch=main)](https://coveralls.io/github/bobuhiro11/gokvm?branch=main) [![code lines](https://sloc.xyz/github/bobuhiro11/gokvm?category=code)](https://sloc.xyz/github/bobuhiro11/gokvm?category=code) [![Go Reference](https://pkg.go.dev/badge/github.com/bobuhiro11/gokvm.svg)](https://pkg.go.dev/github.com/bobuhiro11/gokvm)
 
 
 gokvm is a hypervisor that uses KVM as an acceleration.
@@ -10,12 +10,12 @@ The execution environment is limited to the x86-64 Linux environment.
 This should be useful for those who are interested in how to use KVM from userland.
 The latest version supports the following features:
 
-- [x] kvm acceleration
-- [x] multi processors
-- [x] serial console
+- [x] KVM acceleration
+- [x] Multiple virtual CPUs
+- [x] Serial console
 - [x] virtio-net
 - [x] virtio-blk
-- [x] PVH Boot Protocol
+- [x] Live migration over TCP with optional disk image transfer
 
 **This is an experimental project, so please do not use it in production.**
 
@@ -23,14 +23,21 @@ The latest version supports the following features:
 
 ## CLI
 
-Extract the latest release from [the Github Release tab](https://github.com/bobuhiro11/gokvm/releases) and run it.
-Before running, make sure /dev/kvm exists.
-You can use existing bzImage and initrd, or you can create them using the Makefile of this project.
+- **Host requirements:** x86-64 Linux with read and write access to `/dev/kvm`.
+- **Download:** Extract the Linux amd64 archive from [GitHub Releases](https://github.com/bobuhiro11/gokvm/releases).
+- **Build instead:** With Go 1.21 or newer, run `go build -o gokvm .` from the repository root.
+- **Check KVM:** Run `./gokvm probe` to list KVM capabilities and supported CPUID entries.
 
-```bash
-tar zxvf gokvm*.tar.gz
-./gokvm boot -k ./bzImage -i ./initrd  # To exit, press Ctrl-a x.
-```
+### Boot a guest
+
+1. Use an existing kernel and matching initrd, or prepare the example images with `make bzImage initrd` from the repository root.
+2. Boot the guest:
+
+   ```bash
+   ./gokvm boot -k ./bzImage -i ./initrd
+   ```
+
+- **Boot options:** Run `./gokvm boot -h` for options such as vCPU count (`-c`), memory size (`-m`), TAP interface (`-t`), and disk image (`-d`).
 
 ## Go package
 
