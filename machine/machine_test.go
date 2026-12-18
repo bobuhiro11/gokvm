@@ -397,6 +397,27 @@ func TestHalt(t *testing.T) {
 	}
 }
 
+func TestNewLazy(t *testing.T) {
+	t.Parallel()
+
+	m, err := machine.NewLazy("/dev/kvm", 1, machine.MinMemSize)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		t.Skip(err)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer m.Close()
+
+	for _, off := range []int{0, 1 << 20, machine.MinMemSize - 1} {
+		if got := m.Mem()[off]; got != 0 {
+			t.Fatalf("RAM at %#x = %#x, want zero", off, got)
+		}
+	}
+}
+
 func TestReadWriteAt(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skipf("Skipping test since we are not root")

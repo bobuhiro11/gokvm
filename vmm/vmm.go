@@ -47,7 +47,12 @@ func New(c Config) *VMM {
 
 // Init instantiates a machine.
 func (v *VMM) Init() error {
-	m, err := machine.New(v.Dev, v.NCPUs, v.MemSize)
+	create := machine.NewLazy
+	if v.Debug || v.TraceCount > 0 {
+		create = machine.New
+	}
+
+	m, err := create(v.Dev, v.NCPUs, v.MemSize)
 	if err != nil {
 		return err
 	}

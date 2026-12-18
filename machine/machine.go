@@ -222,6 +222,15 @@ func (m *Machine) startVCPU() bool {
 // New creates a new KVM. This includes opening the kvm device, creating VM, creating
 // vCPUs, and attaching memory, disk (if needed), and tap (if needed).
 func New(kvmPath string, nCpus int, memSize int) (*Machine, error) {
+	return newMachine(kvmPath, nCpus, memSize, false)
+}
+
+// NewLazy leaves untouched guest RAM zero-filled and demand-paged.
+func NewLazy(kvmPath string, nCpus, memSize int) (*Machine, error) {
+	return newMachine(kvmPath, nCpus, memSize, true)
+}
+
+func newMachine(kvmPath string, nCpus, memSize int, lazy bool) (*Machine, error) {
 	if memSize < MinMemSize {
 		return nil, fmt.Errorf("memory size %d:%w", memSize, ErrMemTooSmall)
 	}
@@ -246,23 +255,33 @@ func New(kvmPath string, nCpus int, memSize int) (*Machine, error) {
 		}
 	}
 
-	// Another coding anti-pattern reguired by golangci-lint.
-	// Would not pass review in Google.
+	flags := syscall.MAP_SHARED
+	if lazy {
+		// Private anonymous memory can use THP even when shmem THP is disabled.
+		flags = syscall.MAP_PRIVATE
+	}
+
 	if m.mem, err = syscall.Mmap(-1, 0, memSize,
 		syscall.PROT_READ|syscall.PROT_WRITE,
-		syscall.MAP_SHARED|syscall.MAP_ANONYMOUS); err != nil {
+		flags|syscall.MAP_ANONYMOUS); err != nil {
 		return m, err
+	}
+
+	if lazy {
+		// This hint is optional. Ordinary pages work when THP is unavailable.
+		_ = syscall.Madvise(m.mem, syscall.MADV_HUGEPAGE)
 	}
 
 	if err := m.registerMemory(false); err != nil {
 		return m, err
 	}
 
-	// Poison memory.
-	// 0 is valid instruction and if you start running in the middle of all those
-	// 0's it is impossible to diagnore.
-	for i := highMemBase; i < len(m.mem); i += len(Poison) {
-		copy(m.mem[i:], Poison)
+	if !lazy {
+		// Repeat the trap pattern using a cache-sized source block.
+		mem := m.mem[highMemBase:]
+		for n := copy(mem, Poison); n < len(mem); {
+			n += copy(mem[n:], mem[:min(n, 32<<10)])
+		}
 	}
 
 	return m, nil
