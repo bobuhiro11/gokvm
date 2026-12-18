@@ -627,10 +627,19 @@ func (m *Machine) LoadLinux(kernel, initrd io.ReaderAt, params string) error {
 				continue
 			}
 
+			if p.Filesz > p.Memsz {
+				return fmt.Errorf("ELF segment %d: file size exceeds memory size: %w", i, os.ErrInvalid)
+			}
+
+			ramSize := uint64(len(m.mem))
+			if p.Paddr > ramSize || p.Memsz > ramSize-p.Paddr {
+				return fmt.Errorf("ELF segment %d outside guest RAM: %w", i, ErrMemTooSmall)
+			}
+
 			log.Printf("Load elf segment @%#x from file %#x %#x bytes", p.Paddr, p.Off, p.Filesz)
 
-			n, err := p.ReadAt(m.mem[p.Paddr:], 0)
-			if !errors.Is(err, io.EOF) || uint64(n) != p.Filesz {
+			n, err := p.ReadAt(m.mem[p.Paddr:p.Paddr+p.Filesz], 0)
+			if (err != nil && !errors.Is(err, io.EOF)) || uint64(n) != p.Filesz {
 				return fmt.Errorf("reading ELF prog %d@%#x: %d/%d bytes, err %w", i, p.Paddr, n, p.Filesz, err)
 			}
 

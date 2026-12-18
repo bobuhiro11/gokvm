@@ -3,6 +3,7 @@ package vmm
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sync"
@@ -82,6 +83,8 @@ func (v *VMM) Setup() error {
 		return err
 	}
 
+	defer kern.Close()
+
 	isPVH, err := pvh.CheckPVH(kern)
 	if err != nil {
 		return err
@@ -92,6 +95,7 @@ func (v *VMM) Setup() error {
 		if err != nil {
 			return err
 		}
+		defer initrd.Close()
 	}
 
 	if isPVH {
@@ -99,7 +103,12 @@ func (v *VMM) Setup() error {
 			return err
 		}
 	} else {
-		if err := v.Machine.LoadLinux(kern, initrd, v.Params); err != nil {
+		var ramdisk io.ReaderAt
+		if initrd != nil {
+			ramdisk = initrd
+		}
+
+		if err := v.Machine.LoadLinux(kern, ramdisk, v.Params); err != nil {
 			return err
 		}
 	}
