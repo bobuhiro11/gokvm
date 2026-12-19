@@ -1,4 +1,5 @@
 GOLANGCI_LINT_VERSION = v1.54.2
+CRANE_VERSION = v0.20.2
 
 export GOPATH := $(shell go env GOPATH)
 export PATH := $(GOPATH)/bin:$(PATH)
@@ -21,6 +22,20 @@ gokvm: $(wildcard *.go) $(wildcard */*.go)
 golangci-lint:
 	curl --retry 5 -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh \
 		| sh -s -- -b . $(GOLANGCI_LINT_VERSION)
+
+$(GOPATH)/bin/crane:
+	GOBIN="$(GOPATH)/bin" go install github.com/google/go-containerregistry/cmd/crane@$(CRANE_VERSION)
+
+.PHONY: oci2initramfs-deps
+oci2initramfs-deps: $(GOPATH)/bin/crane
+	@if tar --version 2>/dev/null | grep -q 'GNU tar' && \
+	    cpio --version 2>/dev/null | grep -q 'GNU cpio' && \
+	    command -v gzip >/dev/null; then exit 0; fi; \
+	if ! command -v apt-get >/dev/null; then \
+	    echo 'Install GNU tar, GNU cpio, and gzip with your package manager.' >&2; exit 1; \
+	fi; \
+	as_root=; if [ "$$(id -u)" -ne 0 ]; then as_root=sudo; fi; \
+	$$as_root apt-get update && $$as_root apt-get install -y tar cpio gzip
 
 vda.img:
 	$(eval dir = $(shell mktemp -d))
