@@ -18,10 +18,27 @@ type BootArgs struct {
 	NCPUs      int
 	Dev        string
 	Initrd     string
-	Params     string
+	Params     *string // nil when -p is omitted
 	TapIfName  string
 	Disk       string
 	TraceCount int
+}
+
+// KernelParams returns the explicit command line or the Linux boot defaults.
+func (c *BootArgs) KernelParams() string {
+	if c.Params != nil {
+		return *c.Params
+	}
+
+	// See commit 1621292e73770aabbc146e72036de5e26f901e86 in kvmtool.
+	return `console=ttyS0 earlyprintk=serial ` +
+		`noapic noacpi nowatchdog ` +
+		`nmi_watchdog=0 show_lapic=all mitigations=off ` +
+		`lapic ` +
+		`dyndbg="file arch/x86/kernel/smpboot.c +plf ; file drivers/net/virtio_net.c +plf" ` +
+		`pci=realloc=off ` +
+		`virtio_pci.force_legacy=1 rdinit=/init init=/init ` +
+		`gokvm.ipv4_addr=192.168.20.1/24`
 }
 
 func parseBootArgs(args []string) (*BootArgs, error) {
@@ -31,16 +48,11 @@ func parseBootArgs(args []string) (*BootArgs, error) {
 	bootCmd.StringVar(&c.Dev, "D", "/dev/kvm", "path of kvm device")
 	bootCmd.StringVar(&c.Kernel, "k", "./bzImage", "kernel image path")
 	bootCmd.StringVar(&c.Initrd, "i", "", "initrd path")
-	//  refs: commit 1621292e73770aabbc146e72036de5e26f901e86 in kvmtool
-	bootCmd.StringVar(&c.Params, "p", `console=ttyS0 earlyprintk=serial `+
-		`noapic noacpi notsc nowatchdog `+
-		`nmi_watchdog=0 debug apic=debug show_lapic=all mitigations=off `+
-		`lapic tsc_early_khz=2000 `+
-		`dyndbg="file arch/x86/kernel/smpboot.c +plf ; file drivers/net/virtio_net.c +plf" `+
-		`pci=realloc=off `+
-		`virtio_pci.force_legacy=1 rdinit=/init init=/init `+
-		`gokvm.ipv4_addr=192.168.20.1/24`,
-		"kernel command-line parameters")
+	bootCmd.Func("p", "kernel command-line parameters", func(params string) error {
+		c.Params = &params
+
+		return nil
+	})
 	bootCmd.StringVar(&c.TapIfName, "t", "", `name of tap interface. `+
 		`If the string is an empty, no tap intarface is created. (default"")`)
 	bootCmd.StringVar(&c.Disk, "d", "", "path of disk file (for /dev/vda)")
