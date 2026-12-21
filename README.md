@@ -39,6 +39,28 @@ The latest version supports the following features:
 
 - **Boot options:** Run `./gokvm boot -h` for options such as vCPU count (`-c`), memory size (`-m`), TAP interface (`-t`), and disk image (`-d`).
 
+### Boot an application from an OCI image
+
+With Go installed, the setup target installs `crane` into `$(go env GOPATH)/bin`.
+On Debian and Ubuntu, it uses APT if GNU `tar`, GNU `cpio`, or `gzip` is missing,
+using `sudo` for non-root users. On other distributions, install those packages
+with your package manager.
+
+Use a trusted `linux/amd64` image with `/bin/sh` and basic utilities such as
+`mount` and `poweroff` (for example, an Alpine-based image).
+
+```bash
+make oci2initramfs-deps
+export PATH="$(go env GOPATH)/bin:$PATH"
+./scripts/oci2initramfs.bash python:3.13-alpine initramfs.cpio.gz python --version
+./gokvm boot -k ./bzImage -i ./initramfs.cpio.gz
+```
+
+Supply the command and arguments explicitly. The generated `/init` runs the
+command as root from `/` with a standard `PATH` and powers off the guest when
+it finishes. The example kernel can halt at poweroff, and the host `gokvm`
+process may need to be stopped separately.
+
 ## Go package
 
 This project includes a thin wrapper for the KVM API using ioctl. Please refer to the following link to use it.

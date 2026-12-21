@@ -87,6 +87,34 @@ jobs:
         COVERALLS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: goveralls -service=github -coverprofile c.out
 
+    - name: Boot OCI images
+      if: matrix.go-version == '1.22.x'
+      timeout-minutes: 6
+      run: |
+        make oci2initramfs-deps
+        export PATH="$(go env GOPATH)/bin:$PATH"
+        work=$(mktemp -d)
+        trap 'rm -rf "$work"' EXIT
+
+        boot_oci() {
+          local image=$1 expected=$2 status=0
+          shift 2
+          ./scripts/oci2initramfs.bash "$image" "$work/initramfs.cpio.gz" "$@"
+          # The host process can remain running after the guest halts.
+          timeout 45s ./gokvm boot -k ./bzImage -i "$work/initramfs.cpio.gz" > "$work/boot.log" 2>&1 || status=$?
+          tr -d '\r' < "$work/boot.log" > "$work/console.log"
+          if [[ $status != 0 && $status != 124 ]] ||
+             ! grep -Ex "$expected" "$work/console.log" ||
+             ! grep -E 'reboot: (System halted|Power down)' "$work/console.log"; then
+            cat "$work/console.log"
+            return 1
+          fi
+        }
+
+        boot_oci alpine:latest 'hello' echo hello
+        boot_oci python:3.13-alpine 'Python 3\.13\.[0-9]+' python --version
+        boot_oci node:alpine 'v[0-9]+\.[0-9]+\.[0-9]+' node --version
+
     - name: Clean up
       if: always()
       run: make clean
