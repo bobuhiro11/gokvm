@@ -26,8 +26,9 @@ type IRQInjector interface {
 }
 
 type Serial struct {
-	IER byte
-	LCR byte
+	IER       byte
+	LCR       byte
+	txPending bool
 
 	inputChan chan byte
 	inputMu   sync.Mutex
@@ -82,14 +83,23 @@ func (s *Serial) In(port uint64, values []byte) error {
 		// DLM
 		values[0] = 0x0 // baud rate 9600
 	case port == 2:
-		// IIR
+		// IIR: input has priority over the empty transmitter.
+		switch {
+		case s.IER&1 != 0 && len(s.inputChan) > 0:
+			values[0] = 4
+		case s.txPending:
+			s.txPending = false // Reading IIR acknowledges the transmit interrupt.
+			values[0] = 2
+		default:
+			values[0] = 1
+		}
 	case port == 3:
 		// LCR
 	case port == 4:
 		// MCR
 	case port == 5:
 		// LSR
-		values[0] |= 0x20 // Empty Transmitter Holding Register
+		values[0] = 0x20  // Empty Transmitter Holding Register
 		values[0] |= 0x40 // Empty Data Holding Registers
 
 		if len(s.inputChan) > 0 {
@@ -112,12 +122,14 @@ func (s *Serial) Out(port uint64, values []byte) error {
 	case port == 0 && !s.dlab():
 		// THR
 		fmt.Fprintf(s.output, "%c", values[0])
+		s.txPending = s.IER&2 != 0
 	case port == 0 && s.dlab():
 		// DLL
 	case port == 1 && !s.dlab():
 		// IER
 		s.IER = values[0]
-		if s.IER != 0 {
+		s.txPending = s.IER&2 != 0
+		if s.txPending || (s.IER&1 != 0 && len(s.inputChan) > 0) {
 			err = s.irqInjector.InjectSerialIRQ()
 		}
 	case port == 1 && s.dlab():
@@ -212,6 +224,7 @@ func (s *Serial) SetState(state migration.SerialState) error {
 	}
 
 	s.IER, s.LCR = state.IER, state.LCR
+	s.txPending = s.IER&2 != 0
 
 	for _, b := range state.Input {
 		s.inputChan <- b

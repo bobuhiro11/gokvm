@@ -157,3 +157,35 @@ func TestDefaultOutput(t *testing.T) {
 			got, "B")
 	}
 }
+
+func TestInterruptIdentification(t *testing.T) {
+	t.Parallel()
+	s, err := serial.New(&mockInjector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(reg uint64, want byte) {
+		t.Helper()
+		b := []byte{0xff} // KVM reuses its I/O buffer across exits.
+		if err := s.In(serial.COM1Addr+reg, b); err != nil || b[0] != want {
+			t.Fatalf("register %d: got %x, %v, want %x", reg, b[0], err, want)
+		}
+	}
+	check(2, 1)
+	check(5, 0x60)
+	if err := s.Out(serial.COM1Addr+1, []byte{3}); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 2)
+	check(2, 1)
+	if err := s.Out(serial.COM1Addr, []byte{65}); err != nil {
+		t.Fatal(err)
+	}
+	s.GetInputChan() <- 'a'
+	check(2, 4)
+	check(5, 0x61)
+	check(0, 'a')
+	check(2, 2)
+	check(2, 1)
+	check(5, 0x60)
+}
