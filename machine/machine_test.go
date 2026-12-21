@@ -2,6 +2,8 @@ package machine_test
 
 import (
 	"bytes"
+	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -810,5 +812,54 @@ func TestGetReg(t *testing.T) { // nolint:paralleltest
 
 	if _, err := machine.GetReg(r, x86asm.AL); err == nil {
 		t.Errorf("GetReg(r, x86asm.AL): got nil, want err")
+	}
+}
+
+func TestLoadLinuxSegmentBounds(t *testing.T) {
+	t.Parallel()
+
+	const size = machine.MinMemSize
+
+	m, err := machine.NewLazy("/dev/kvm", 1, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	var kernel bytes.Buffer
+
+	header := elf.Header64{
+		Ident:   [16]byte{0x7f, 'E', 'L', 'F', 2, 1, 1},
+		Version: 1, Phoff: 64, Phentsize: 56, Phnum: 1,
+	}
+
+	if err := binary.Write(&kernel, binary.LittleEndian, header); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		addr, filesz, memsz uint64
+		want                error
+	}{
+		{size - 1, 1, 2, machine.ErrMemTooSmall},
+		{0x100000, 2, 1, os.ErrInvalid},
+		{size - 1, 1, 1, nil},
+		{^uint64(0), 1, 1, machine.ErrMemTooSmall},
+	} {
+		kernel.Truncate(int(header.Phoff))
+
+		prog := elf.Prog64{
+			Type: uint32(elf.PT_LOAD), Paddr: tc.addr,
+			Filesz: tc.filesz, Memsz: tc.memsz,
+		}
+
+		if err := binary.Write(&kernel, binary.LittleEndian, prog); err != nil {
+			t.Fatal(err)
+		}
+
+		err := m.LoadLinux(bytes.NewReader(kernel.Bytes()), nil, "")
+		if !errors.Is(err, tc.want) {
+			t.Errorf("segment %+v: got %v, want %v", prog, err, tc.want)
+		}
 	}
 }
