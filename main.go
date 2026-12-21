@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/bobuhiro11/gokvm/flag"
+	"github.com/bobuhiro11/gokvm/kvm"
 	"github.com/bobuhiro11/gokvm/probe"
 	"github.com/bobuhiro11/gokvm/vmm"
 )
@@ -75,7 +76,7 @@ func bootVM(bootArgs *flag.BootArgs) error {
 		Dev:        bootArgs.Dev,
 		Kernel:     bootArgs.Kernel,
 		Initrd:     bootArgs.Initrd,
-		Params:     bootArgs.Params,
+		Params:     bootArgs.KernelParams(),
 		TapIfName:  bootArgs.TapIfName,
 		Disk:       bootArgs.Disk,
 		NCPUs:      bootArgs.NCPUs,
@@ -87,6 +88,18 @@ func bootVM(bootArgs *flag.BootArgs) error {
 
 	if err := vmm.Init(); err != nil {
 		return err
+	}
+
+	if bootArgs.Params == nil {
+		// Avoid slow timer calibration without assuming a fixed TSC frequency.
+		fd, err := vmm.CPUToFD(0)
+		if err != nil {
+			return err
+		}
+
+		if khz, err := kvm.GetTSCKHz(fd); err == nil && khz > 0 {
+			vmm.Params += fmt.Sprintf(" tsc_early_khz=%d", khz)
+		}
 	}
 
 	if err := vmm.Setup(); err != nil {

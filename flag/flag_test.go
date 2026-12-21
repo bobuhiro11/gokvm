@@ -78,7 +78,7 @@ func TestParseBootArgs(t *testing.T) {
 		t.Error("invalid initrd path")
 	}
 
-	if c.Params != "params" {
+	if c.KernelParams() != "params" {
 		t.Error("invalid kernel command-line parameters")
 	}
 
@@ -128,10 +128,10 @@ func TestParseBootArgsWithDefaults(t *testing.T) {
 		t.Error("invalid initrd path")
 	}
 
-	if c.Params != `console=ttyS0 earlyprintk=serial `+
-		`noapic noacpi notsc nowatchdog `+
-		`nmi_watchdog=0 debug apic=debug show_lapic=all mitigations=off `+
-		`lapic tsc_early_khz=2000 `+
+	if c.Params != nil || c.KernelParams() != `console=ttyS0 earlyprintk=serial `+
+		`noapic noacpi nowatchdog `+
+		`nmi_watchdog=0 show_lapic=all mitigations=off `+
+		`lapic `+
 		`dyndbg="file arch/x86/kernel/smpboot.c +plf ; file drivers/net/virtio_net.c +plf" `+
 		`pci=realloc=off `+
 		`virtio_pci.force_legacy=1 rdinit=/init init=/init `+
@@ -203,5 +203,20 @@ func TestParseMigrationArgs(t *testing.T) {
 
 	if _, _, _, _, err := flag.ParseArgs([]string{"gokvm", "migrate"}); err == nil {
 		t.Fatal("accepted migration without a socket and destination")
+	}
+}
+
+func TestExplicitKernelParams(t *testing.T) {
+	t.Parallel()
+
+	for _, params := range []string{"", "notsc tsc_early_khz=2000"} {
+		c, _, _, _, err := flag.ParseArgs([]string{"gokvm", "boot", "-p", params}) //nolint:dogsled
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if c.Params == nil || c.KernelParams() != params {
+			t.Fatalf("got %q, want explicit command line %q", c.KernelParams(), params)
+		}
 	}
 }

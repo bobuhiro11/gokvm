@@ -12,6 +12,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -248,9 +249,10 @@ func newMachine(kvmPath string, nCpus, memSize int, lazy bool) (*Machine, error)
 
 	m.vcpuTIDs = make([]int32, nCpus)
 
-	// initCPUIDs here manually
+	// KVM reports TSC deadline support separately from supported CPUID.
+	deadline, capErr := kvm.CheckExtension(m.kvmFd, kvm.CapTSCDeadlineTimer)
 	for cpuNr := range m.runs {
-		if err := m.initCPUID(cpuNr); err != nil {
+		if err := m.initCPUID(cpuNr, capErr == nil && deadline != 0); err != nil {
 			return nil, err
 		}
 	}
@@ -356,6 +358,10 @@ func (m *Machine) RunData() []*kvm.RunData {
 }
 
 func (m *Machine) LoadPVH(kern, initrd *os.File, cmdline string) error {
+	if err := m.applyTimerParams(cmdline); err != nil {
+		return err
+	}
+
 	// Set EDBA-Pointer
 	edbaval := uint32(bootparam.EBDAStart >> 4)
 	edbabytes := make([]byte, 4)
@@ -504,6 +510,10 @@ func (m *Machine) LoadPVH(kern, initrd *os.File, cmdline string) error {
 // LoadLinux loads a bzImage or ELF file, an optional initrd, and
 // optional params.
 func (m *Machine) LoadLinux(kernel, initrd io.ReaderAt, params string) error {
+	if err := m.applyTimerParams(params); err != nil {
+		return err
+	}
+
 	var (
 		DefaultKernelAddr = uint64(highMemBase)
 		err               error
@@ -838,7 +848,29 @@ func (m *Machine) initSregs(vcpufd uintptr, amd64 bool) error {
 	return nil
 }
 
-func (m *Machine) initCPUID(cpu int) error {
+// A guest that disables the TSC must not select the TSC deadline timer.
+// Restore the original KVM CPU model before the first KVM_RUN in this case.
+func (m *Machine) applyTimerParams(params string) error {
+	for _, arg := range strings.Fields(params) {
+		if arg == "--" {
+			break
+		}
+
+		if arg == "notsc" {
+			for cpu := range m.runs {
+				if err := m.initCPUID(cpu, false); err != nil {
+					return err
+				}
+			}
+
+			break
+		}
+	}
+
+	return nil
+}
+
+func (m *Machine) initCPUID(cpu int, deadline bool) error {
 	cpuid := kvm.CPUID{
 		Nent:    100,
 		Entries: make([]kvm.CPUIDEntry2, 100),
@@ -846,6 +878,10 @@ func (m *Machine) initCPUID(cpu int) error {
 
 	if err := kvm.GetSupportedCPUID(m.kvmFd, &cpuid); err != nil {
 		return err
+	}
+
+	if deadline {
+		enableTSCDeadline(cpuid.Entries[:cpuid.Nent])
 	}
 
 	// https://www.kernel.org/doc/html/latest/virt/kvm/cpuid.html
@@ -1430,4 +1466,19 @@ func (m *Machine) InitDevices(pvhBoot bool) error {
 	m.initIOPortHandlers()
 
 	return nil
+}
+
+func enableTSCDeadline(entries []kvm.CPUIDEntry2) {
+	const (
+		tsc      = 1 << 4
+		apic     = 1 << 9
+		deadline = 1 << 24
+	)
+
+	for i := range entries {
+		e := &entries[i]
+		if e.Function == 1 && e.Edx&(tsc|apic) == tsc|apic {
+			e.Ecx |= deadline
+		}
+	}
 }
